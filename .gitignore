@@ -1,0 +1,16 @@
+# Local crawl database — this is per-machine data, not source code
+freeming_toad.db
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+env/
+
+# OS / editor cruft
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

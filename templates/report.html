@@ -1,0 +1,162 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Site Audit Report — {{ label or start_url }}</title>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@500;600;700&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --ink: #1c2422;
+    --dim: #5a6a64;
+    --line: #dfe6e2;
+    --panel: #f4f7f5;
+    --accent: #b5791f;
+    --high: #b23a2a;
+    --medium: #a3720f;
+    --low: #3f6357;
+    --mono: 'IBM Plex Mono', monospace;
+    --sans: 'Inter', sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: #fff;
+    color: var(--ink);
+    font-family: var(--sans);
+    -webkit-font-smoothing: antialiased;
+  }
+  .wrap { max-width: 900px; margin: 0 auto; padding: 40px 32px 80px; }
+
+  .top-bar { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
+  .brand { display: flex; align-items: center; gap: 10px; }
+  .brand img { display: block; }
+  .brand-name { font-family: var(--mono); font-size: 15px; font-weight: 700; }
+  .brand-sub { font-size: 11px; color: var(--dim); }
+
+  #printBtn {
+    font-family: var(--sans); font-weight: 600; font-size: 13px;
+    border-radius: 6px; padding: 9px 16px; cursor: pointer;
+    background: var(--accent); color: #fff; border: none;
+  }
+
+  h1 { font-size: 26px; margin: 28px 0 4px; }
+  .meta { color: var(--dim); font-size: 13px; margin-bottom: 28px; }
+
+  .stats { display: grid; grid-template-columns: repeat(5, 1fr); gap: 10px; margin-bottom: 36px; }
+  .stat { border: 1px solid var(--line); border-radius: 8px; padding: 14px; text-align: center; }
+  .stat .n { font-family: var(--mono); font-size: 22px; font-weight: 700; }
+  .stat .l { font-size: 10.5px; color: var(--dim); text-transform: uppercase; letter-spacing: 0.05em; margin-top: 2px; }
+  .stat.high .n { color: var(--high); }
+  .stat.medium .n { color: var(--medium); }
+  .stat.low .n { color: var(--low); }
+
+  section { margin-bottom: 36px; page-break-inside: avoid; }
+  .section-title {
+    font-size: 16px; font-weight: 700; margin: 0 0 4px; padding-left: 12px;
+    border-left: 4px solid var(--line);
+  }
+  section.high .section-title { border-color: var(--high); }
+  section.medium .section-title { border-color: var(--medium); }
+  section.low .section-title { border-color: var(--low); }
+  .section-note { font-size: 12.5px; color: var(--dim); margin: 0 0 14px 16px; }
+
+  table { border-collapse: collapse; width: 100%; font-size: 12.5px; }
+  th, td { padding: 8px 10px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
+  th { background: var(--panel); font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--dim); font-weight: 600; }
+  td.url-cell { font-family: var(--mono); font-size: 11.5px; word-break: break-all; }
+
+  .empty-note { font-size: 13px; color: var(--dim); padding: 10px 16px; }
+
+  footer { margin-top: 48px; border-top: 1px solid var(--line); padding-top: 16px; color: var(--dim); font-size: 11.5px; }
+
+  @media print {
+    .no-print { display: none !important; }
+    .wrap { padding: 0 8px; }
+    section { page-break-inside: avoid; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <div class="top-bar">
+    <div class="brand">
+      <img src="/static/toad-badge.png" alt="" width="34" height="34">
+      <div>
+        <div class="brand-name">FREEMING TOAD</div>
+        <div class="brand-sub">by Large Fraction LLC</div>
+      </div>
+    </div>
+    <button id="printBtn" class="no-print" onclick="window.print()">Print / Save as PDF</button>
+  </div>
+
+  <h1>Site Audit Report</h1>
+  <div class="meta">
+    Prepared for <strong>{{ label or start_url }}</strong>{% if label %} ({{ start_url }}){% endif %}
+    &nbsp;·&nbsp; {{ started_at_fmt }}
+    &nbsp;·&nbsp; {{ total_pages }} pages crawled
+  </div>
+
+  <div class="stats">
+    <div class="stat"><div class="n">{{ total_pages }}</div><div class="l">Pages crawled</div></div>
+    <div class="stat high"><div class="n">{{ broken_count }}</div><div class="l">Broken pages</div></div>
+    <div class="stat high"><div class="n">{{ issues.high|length }}</div><div class="l">High priority</div></div>
+    <div class="stat medium"><div class="n">{{ issues.medium|length }}</div><div class="l">Medium priority</div></div>
+    <div class="stat low"><div class="n">{{ issues.low|length }}</div><div class="l">Low priority</div></div>
+  </div>
+
+  <section class="high">
+    <div class="section-title">High priority — fix these first</div>
+    <div class="section-note">Broken pages, missing titles, and canonicals pointing off-site — the issues most likely to hurt rankings or user experience.</div>
+    {% if issues.high %}
+    <table>
+      <thead><tr><th style="width:22%;">Issue</th><th style="width:48%;">Page</th><th>Detail</th></tr></thead>
+      <tbody>
+        {% for i in issues.high %}
+        <tr><td>{{ i.issue }}</td><td class="url-cell">{{ i.url }}</td><td>{{ i.detail }}</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    {% else %}
+    <div class="empty-note">None found — nice.</div>
+    {% endif %}
+  </section>
+
+  <section class="medium">
+    <div class="section-title">Medium priority</div>
+    <div class="section-note">Missing meta descriptions, duplicate titles, missing H1s, and orphaned pages — worth cleaning up.</div>
+    {% if issues.medium %}
+    <table>
+      <thead><tr><th style="width:22%;">Issue</th><th style="width:48%;">Page</th><th>Detail</th></tr></thead>
+      <tbody>
+        {% for i in issues.medium %}
+        <tr><td>{{ i.issue }}</td><td class="url-cell">{{ i.url }}</td><td>{{ i.detail }}</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    {% else %}
+    <div class="empty-note">None found.</div>
+    {% endif %}
+  </section>
+
+  <section class="low">
+    <div class="section-title">Low priority</div>
+    <div class="section-note">Smaller polish items — missing alt text, structured data, and page speed notes.</div>
+    {% if issues.low %}
+    <table>
+      <thead><tr><th style="width:22%;">Issue</th><th style="width:48%;">Page</th><th>Detail</th></tr></thead>
+      <tbody>
+        {% for i in issues.low %}
+        <tr><td>{{ i.issue }}</td><td class="url-cell">{{ i.url }}</td><td>{{ i.detail }}</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    {% else %}
+    <div class="empty-note">None found.</div>
+    {% endif %}
+  </section>
+
+  <footer>Generated by Freeming Toad, by Large Fraction LLC. Runs locally — please only crawl sites you own or have permission to audit.</footer>
+</div>
+</body>
+</html>

@@ -1,0 +1,1234 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Freeming Toad — site auditor</title>
+<link rel="icon" type="image/png" sizes="32x32" href="/static/favicon-32.png">
+<link rel="icon" type="image/png" sizes="64x64" href="/static/favicon-64.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --bg: #171b1a;
+    --panel: #1e2422;
+    --panel-raised: #242b28;
+    --line: #33403c;
+    --text: #e7ede9;
+    --text-dim: #93a49c;
+    --accent: #d9a441;
+    --good: #4fae8e;
+    --bad: #d1604a;
+    --redirect: #7ea3c9;
+    --mono: 'IBM Plex Mono', monospace;
+    --sans: 'Inter', sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    -webkit-font-smoothing: antialiased;
+  }
+  .wrap { width: 100%; margin: 0 auto; padding: 32px 32px 64px; }
+
+  header.top { display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; flex-wrap: wrap; gap: 12px; }
+  .brand { display: flex; align-items: center; gap: 16px; }
+  .brand-text { display: flex; flex-direction: column; gap: 2px; }
+  .brand-name { font-family: var(--mono); font-size: 28px; font-weight: 700; letter-spacing: -0.01em; line-height: 1; }
+  .brand-sub { font-family: var(--sans); font-size: 12.5px; color: var(--text-dim); }
+  .tagline { color: var(--text-dim); font-size: 13px; }
+  .headline { font-family: var(--sans); font-size: 18px; font-weight: 600; color: var(--accent); margin: 4px 0 24px; }
+
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 20px; margin-bottom: 20px; }
+
+  .controls { display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-end; }
+  .field { display: flex; flex-direction: column; gap: 6px; }
+  .field label { font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--text-dim); }
+  .field input[type=text], .field input[type=number] {
+    background: var(--bg); border: 1px solid var(--line); color: var(--text);
+    padding: 9px 10px; border-radius: 6px; font-family: var(--mono); font-size: 13px;
+    min-width: 90px;
+  }
+  #url { min-width: 320px; flex: 1; }
+  .field.checkbox { flex-direction: row; align-items: center; gap: 8px; }
+  .field.checkbox label { text-transform: none; letter-spacing: 0; font-size: 13px; color: var(--text); }
+  input:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+  button {
+    font-family: var(--sans); font-weight: 600; font-size: 13px;
+    border-radius: 6px; padding: 10px 18px; cursor: pointer; border: 1px solid transparent;
+  }
+  button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  #startBtn { background: var(--accent); color: #201a0c; }
+  #startBtn:hover { filter: brightness(1.08); }
+  #startBtn:disabled { background: var(--line); color: var(--text-dim); cursor: not-allowed; }
+  #stopBtn { background: transparent; border-color: var(--bad); color: var(--bad); }
+  #stopBtn:disabled { border-color: var(--line); color: var(--text-dim); cursor: not-allowed; }
+  .ghost-btn { background: transparent; border-color: var(--line); color: var(--text); }
+
+  .ticker-row { display: flex; align-items: center; gap: 10px; font-family: var(--mono); font-size: 12px; color: var(--text-dim); padding: 10px 20px; }
+  .ticker-row .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--text-dim); flex: none; }
+  .ticker-row.live .dot { background: var(--good); animation: pulse 1.2s infinite; }
+  @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.3; } }
+  #ticker { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  .stats { display: grid; grid-template-columns: repeat(8, 1fr); gap: 12px; }
+  .stat { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; }
+  .stat .n { font-family: var(--mono); font-size: 24px; font-weight: 600; }
+  .stat .l { font-size: 11px; color: var(--text-dim); text-transform: uppercase; letter-spacing: 0.06em; margin-top: 4px; }
+  .stat.bad .n { color: var(--bad); }
+  .stat.redirect .n { color: var(--redirect); }
+  .stat.accent .n { color: var(--accent); }
+
+  .tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--line); margin: 24px 0 0; }
+  .tab { padding: 10px 16px; font-size: 13px; font-weight: 600; color: var(--text-dim); cursor: pointer; border-bottom: 2px solid transparent; }
+  .tab.active { color: var(--text); border-bottom-color: var(--accent); }
+
+  .table-wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: 10px; margin-top: 16px; }
+  table { border-collapse: collapse; width: 100%; font-size: 12.5px; font-family: var(--mono); }
+  th, td { padding: 8px 10px; border-bottom: 1px solid var(--line); text-align: left; white-space: nowrap; }
+  th { position: sticky; top: 0; background: var(--panel-raised); color: var(--text-dim); font-weight: 500; text-transform: uppercase; font-size: 10.5px; letter-spacing: 0.05em; cursor: pointer; }
+  tr:hover td { background: rgba(255,255,255,0.02); }
+  td.url-cell { max-width: 420px; overflow: hidden; text-overflow: ellipsis; color: var(--text); }
+  .badge { display: inline-block; padding: 2px 8px; border-radius: 20px; font-size: 11px; font-weight: 600; }
+  .badge.ok { background: rgba(79,174,142,0.15); color: var(--good); }
+  .badge.redirect { background: rgba(126,163,201,0.15); color: var(--redirect); }
+  .badge.bad { background: rgba(209,96,74,0.15); color: var(--bad); }
+  .badge.blocked { background: rgba(217,164,65,0.15); color: var(--accent); }
+
+  .filter-bar { display: flex; gap: 8px; margin-top: 14px; flex-wrap: wrap; }
+  .chip { font-size: 12px; padding: 6px 12px; border-radius: 20px; border: 1px solid var(--line); color: var(--text-dim); cursor: pointer; }
+  .chip.active { background: var(--accent); color: #201a0c; border-color: var(--accent); }
+
+  .tree { font-family: var(--mono); font-size: 12.5px; line-height: 1.9; }
+  .tree-row { display: flex; align-items: center; gap: 8px; }
+  .tree-indent { color: var(--line); }
+
+  .empty { color: var(--text-dim); font-size: 13px; padding: 40px; text-align: center; }
+  footer { text-align: center; color: var(--text-dim); font-size: 11.5px; margin-top: 40px; }
+
+  @media (max-width: 900px) {
+    .stats { grid-template-columns: repeat(4, 1fr); }
+  }
+  @media (max-width: 560px) {
+    .stats { grid-template-columns: repeat(2, 1fr); }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <header class="top">
+    <div class="brand">
+      <img src="/static/toad-badge.png" alt="" width="64" height="64" style="display:block;">
+      <div class="brand-text">
+        <div class="brand-name">FREEMING TOAD</div>
+        <div class="brand-sub">by Large Fraction LLC</div>
+      </div>
+    </div>
+    <div style="display:flex; gap:8px;">
+      <button id="schedulesNavBtn" class="ghost-btn">Schedules</button>
+      <button id="historyNavBtn" class="ghost-btn">History</button>
+    </div>
+  </header>
+  <div class="headline">Paying for crawl tools? That's cute.</div>
+
+  <div id="newCrawlView">
+
+  <div class="panel">
+    <div class="controls">
+      <div class="field" style="flex:2;">
+        <label for="url">Start URL</label>
+        <input type="text" id="url" placeholder="https://example.com">
+      </div>
+      <div class="field" style="flex:1;">
+        <label for="label">Label (optional)</label>
+        <input type="text" id="label" placeholder="e.g. client name">
+      </div>
+      <div class="field">
+        <label for="maxPages">Max pages</label>
+        <input type="number" id="maxPages" value="100" min="1" max="2000">
+      </div>
+      <div class="field">
+        <label for="maxDepth">Max depth</label>
+        <input type="number" id="maxDepth" value="3" min="0" max="10">
+      </div>
+      <div class="field">
+        <label for="delay">Delay (s)</label>
+        <input type="number" id="delay" value="0.15" min="0" max="3" step="0.05">
+      </div>
+      <div class="field">
+        <label for="userAgentPreset">Crawl as</label>
+        <select id="userAgentPreset" style="background: var(--bg); border: 1px solid var(--line); color: var(--text); padding: 9px 10px; border-radius: 6px; font-family: var(--mono); font-size: 13px;"></select>
+      </div>
+      <div class="field" id="customUserAgentField" style="display:none; flex:2;">
+        <label for="customUserAgent">Custom user-agent string</label>
+        <input type="text" id="customUserAgent" placeholder="Mozilla/5.0 ...">
+      </div>
+      <div class="field checkbox">
+        <input type="checkbox" id="respectRobots" checked>
+        <label for="respectRobots">Respect robots.txt</label>
+      </div>
+      <button id="startBtn">Start crawl</button>
+      <button id="stopBtn" disabled>Stop</button>
+      <button id="exportBtn" class="ghost-btn" disabled>Export CSV</button>
+      <button id="reportBtn" class="ghost-btn" disabled>Client Report</button>
+    </div>
+    <details style="margin-top: 14px;">
+      <summary style="cursor:pointer; font-size:12px; color:var(--text-dim); text-transform:uppercase; letter-spacing:0.06em;">Exclude paths (optional)</summary>
+      <div style="margin-top:10px;">
+        <textarea id="excludePatterns" rows="3" placeholder="/admin/*&#10;*?sort=*&#10;/product/\d+" style="width:100%; background:var(--bg); border:1px solid var(--line); color:var(--text); padding:9px 10px; border-radius:6px; font-family:var(--mono); font-size:13px; resize:vertical; box-sizing:border-box;"></textarea>
+        <div style="font-size:11.5px; color:var(--text-dim); margin-top:6px;">One pattern per line. Use <code>*</code> as a wildcard (e.g. <code>/admin/*</code>, <code>*?sort=*</code>), or write full regex — auto-detected either way (e.g. <code>/product/\d+</code>).</div>
+      </div>
+    </details>
+  </div>
+
+  <div class="panel" style="padding: 0;">
+    <div class="ticker-row" id="tickerRow">
+      <span class="dot"></span>
+      <span id="ticker">Idle — enter a URL and start a crawl.</span>
+    </div>
+  </div>
+
+  <div class="stats">
+    <div class="stat"><div class="n" id="statCrawled">0</div><div class="l">Crawled</div></div>
+    <div class="stat"><div class="n" id="statQueued">0</div><div class="l">Queued</div></div>
+    <div class="stat bad"><div class="n" id="statBroken">0</div><div class="l">Broken</div></div>
+    <div class="stat redirect"><div class="n" id="statRedirects">0</div><div class="l">Redirects</div></div>
+    <div class="stat accent"><div class="n" id="statMissingTitle">0</div><div class="l">Missing title</div></div>
+    <div class="stat accent"><div class="n" id="statDupTitle">0</div><div class="l">Duplicate titles</div></div>
+    <div class="stat accent"><div class="n" id="statNoJsonLd">0</div><div class="l">No JSON-LD</div></div>
+    <div class="stat accent"><div class="n" id="statOrphan">0</div><div class="l">Orphan pages</div></div>
+  </div>
+
+  <div class="tabs">
+    <div class="tab active" data-tab="pages">All pages</div>
+    <div class="tab" data-tab="issues">Issues</div>
+    <div class="tab" data-tab="images">Images</div>
+    <div class="tab" data-tab="structure">Site structure</div>
+    <div class="tab" data-tab="aiaccess">AI Access</div>
+  </div>
+
+  <div id="pagesTab">
+    <div class="filter-bar">
+      <div class="chip active" data-filter="all">All</div>
+      <div class="chip" data-filter="ok">2xx</div>
+      <div class="chip" data-filter="redirect">3xx</div>
+      <div class="chip" data-filter="bad">4xx/5xx</div>
+    </div>
+    <div class="table-wrap">
+      <table id="pagesTable">
+        <thead>
+          <tr>
+            <th data-sort="depth">Depth</th>
+            <th data-sort="status">Status</th>
+            <th data-sort="url">URL</th>
+            <th data-sort="title">Title</th>
+            <th data-sort="title_length">Len</th>
+            <th data-sort="meta_description_length">Meta len</th>
+            <th data-sort="h1_count">H1s</th>
+            <th data-sort="word_count">Words</th>
+            <th data-sort="canonical">Canonical</th>
+            <th data-sort="json_ld_count">JSON-LD</th>
+            <th data-sort="internal_links_count">Internal</th>
+            <th data-sort="external_links_count">External</th>
+            <th data-sort="incoming_links_count">In-links</th>
+            <th data-sort="size_bytes">Size (KB)</th>
+            <th data-sort="response_time_ms">Time (ms)</th>
+          </tr>
+        </thead>
+        <tbody id="pagesBody"></tbody>
+      </table>
+    </div>
+    <div class="empty" id="pagesEmpty">No pages crawled yet.</div>
+  </div>
+
+  <div id="issuesTab" style="display:none;">
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Issue</th><th>URL</th><th>Detail</th></tr></thead>
+        <tbody id="issuesBody"></tbody>
+      </table>
+    </div>
+    <div class="empty" id="issuesEmpty">No issues found yet.</div>
+  </div>
+
+  <div id="imagesTab" style="display:none;">
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Page</th><th>Image</th><th>Issue</th></tr></thead>
+        <tbody id="imagesBody"></tbody>
+      </table>
+    </div>
+    <div class="empty" id="imagesEmpty">No image issues found yet.</div>
+  </div>
+
+  <div id="structureTab" style="display:none;">
+    <div class="panel tree" id="treeBody">Crawl a site to see its structure.</div>
+  </div>
+
+  <div id="aiaccessTab" style="display:none;">
+    <div class="panel" id="llmsTxtPanel">Crawl a site to check for llms.txt.</div>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>AI Crawler</th><th>Access</th><th>Via</th></tr></thead>
+        <tbody id="aiAccessBody"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <footer>Runs locally against the URL you provide. Please only crawl sites you own or have permission to audit.</footer>
+  </div>
+
+  <div id="historyView" style="display:none;">
+    <div class="panel" style="display:flex; justify-content:space-between; align-items:center;">
+      <div class="tagline">Crawls are saved locally and survive a server restart. Pick two to compare.</div>
+      <div style="display:flex; gap:8px;">
+        <button id="compareBtn" class="ghost-btn" disabled>Compare selected</button>
+        <button id="newCrawlNavBtn" class="ghost-btn">＋ New crawl</button>
+      </div>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th></th><th>Label / URL</th><th>Started</th><th>Status</th><th>Pages</th><th></th></tr>
+        </thead>
+        <tbody id="historyBody"></tbody>
+      </table>
+    </div>
+    <div class="empty" id="historyEmpty" style="display:none;">No saved crawls yet — run one from "New crawl".</div>
+  </div>
+
+  <div id="diffView" style="display:none;">
+    <div class="panel" style="display:flex; justify-content:space-between; align-items:center;">
+      <div class="tagline" id="diffHeader">Comparing crawls…</div>
+      <button id="backToHistoryBtn" class="ghost-btn">← Back to History</button>
+    </div>
+    <div class="stats" id="diffStats" style="grid-template-columns: repeat(6, 1fr);"></div>
+    <div id="diffSections"></div>
+  </div>
+
+  <div id="schedulesView" style="display:none;">
+    <div class="panel">
+      <div class="controls">
+        <div class="field" style="flex:2;">
+          <label for="schedUrl">Start URL</label>
+          <input type="text" id="schedUrl" placeholder="https://example.com">
+        </div>
+        <div class="field" style="flex:1;">
+          <label for="schedLabel">Label (optional)</label>
+          <input type="text" id="schedLabel" placeholder="e.g. client name">
+        </div>
+        <div class="field">
+          <label for="schedFrequency">Frequency</label>
+          <select id="schedFrequency" style="background: var(--bg); border: 1px solid var(--line); color: var(--text); padding: 9px 10px; border-radius: 6px; font-family: var(--mono); font-size: 13px;">
+            <option value="1">Every hour</option>
+            <option value="6">Every 6 hours</option>
+            <option value="24" selected>Every day</option>
+            <option value="168">Every week</option>
+            <option value="720">Every 30 days</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="schedMaxPages">Max pages</label>
+          <input type="number" id="schedMaxPages" value="100" min="1" max="2000">
+        </div>
+        <div class="field">
+          <label for="schedMaxDepth">Max depth</label>
+          <input type="number" id="schedMaxDepth" value="3" min="0" max="10">
+        </div>
+        <div class="field">
+          <label for="schedDelay">Delay (s)</label>
+          <input type="number" id="schedDelay" value="0.15" min="0" max="3" step="0.05">
+        </div>
+        <div class="field checkbox">
+          <input type="checkbox" id="schedRespectRobots" checked>
+          <label for="schedRespectRobots">Respect robots.txt</label>
+        </div>
+        <button id="createScheduleBtn">Create schedule</button>
+      </div>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>Label / URL</th><th>Frequency</th><th>Next run</th><th>Last run</th><th></th></tr>
+        </thead>
+        <tbody id="schedulesBody"></tbody>
+      </table>
+    </div>
+    <div class="empty" id="schedulesEmpty" style="display:none;">No recurring crawls set up yet.</div>
+  </div>
+
+  <div id="changelogView" style="display:none;">
+    <div class="panel" style="display:flex; justify-content:space-between; align-items:center;">
+      <div class="tagline" id="changelogHeader">Changelog</div>
+      <button id="backToSchedulesBtn" class="ghost-btn">← Back to Schedules</button>
+    </div>
+    <div id="changelogBody"></div>
+    <div class="empty" id="changelogEmpty" style="display:none;">Only one run so far — check back after the next scheduled crawl.</div>
+  </div>
+
+</div>
+
+<script>
+let crawlId = null;
+let polling = null;
+let pages = [];
+let imageIssues = [];
+let sitemapOrphans = [];
+let sitemapFound = false;
+let aiCrawlerAccess = [];
+let llmsTxt = { found: false, size_bytes: 0, title: null, line_count: 0 };
+let lastMaxDepth = null;
+let currentFilter = 'all';
+let currentTab = 'pages';
+let sortKey = null;
+let sortDir = 1;
+
+const $ = (id) => document.getElementById(id);
+
+function statusClass(status) {
+  if (status === 'blocked') return 'blocked';
+  if (status === 'error' || (typeof status === 'number' && status >= 400)) return 'bad';
+  if (typeof status === 'number' && status >= 300) return 'redirect';
+  if (typeof status === 'number' && status >= 200) return 'ok';
+  return '';
+}
+
+function escapeHtml(s) {
+  if (s === null || s === undefined) return '';
+  return String(s).replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+function hammingDistance(a, b) {
+  let x = BigInt(a) ^ BigInt(b);
+  let count = 0;
+  while (x) { count += Number(x & 1n); x >>= 1n; }
+  return count;
+}
+
+function normalizeUrlForCompare(url) {
+  return url.replace(/\/$/, '').toLowerCase();
+}
+
+function uaNote(userAgent) {
+  if (!userAgent || userAgent.includes('FreemingToad')) return '';
+  const short = userAgent.length > 60 ? userAgent.slice(0, 60) + '…' : userAgent;
+  return ` — crawled as: ${short}`;
+}
+
+function excludedNote(count) {
+  return count ? ` ${count} link${count === 1 ? '' : 's'} skipped by exclusion rules.` : '';
+}
+
+$('startBtn').addEventListener('click', startCrawl);
+$('stopBtn').addEventListener('click', stopCrawl);
+$('exportBtn').addEventListener('click', () => {
+  if (crawlId) window.location.href = `/api/export/${crawlId}`;
+});
+$('reportBtn').addEventListener('click', () => {
+  if (crawlId) window.open(`/report/${crawlId}`, '_blank');
+});
+
+document.querySelectorAll('.tab').forEach(tab => {
+  tab.addEventListener('click', () => {
+    document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+    tab.classList.add('active');
+    currentTab = tab.dataset.tab;
+    $('pagesTab').style.display = currentTab === 'pages' ? '' : 'none';
+    $('issuesTab').style.display = currentTab === 'issues' ? '' : 'none';
+    $('imagesTab').style.display = currentTab === 'images' ? '' : 'none';
+    $('structureTab').style.display = currentTab === 'structure' ? '' : 'none';
+    $('aiaccessTab').style.display = currentTab === 'aiaccess' ? '' : 'none';
+    render();
+  });
+});
+
+document.querySelectorAll('.chip').forEach(chip => {
+  chip.addEventListener('click', () => {
+    document.querySelectorAll('.chip').forEach(c => c.classList.remove('active'));
+    chip.classList.add('active');
+    currentFilter = chip.dataset.filter;
+    render();
+  });
+});
+
+document.querySelectorAll('th[data-sort]').forEach(th => {
+  th.addEventListener('click', () => {
+    const key = th.dataset.sort;
+    if (sortKey === key) sortDir *= -1; else { sortKey = key; sortDir = 1; }
+    render();
+  });
+});
+
+async function startCrawl() {
+  const url = $('url').value.trim();
+  if (!url) { $('url').focus(); return; }
+
+  pages = [];
+  $('startBtn').disabled = true;
+  $('stopBtn').disabled = false;
+  $('exportBtn').disabled = true;
+  $('reportBtn').disabled = true;
+  $('tickerRow').classList.add('live');
+  $('ticker').textContent = 'Starting crawl…';
+
+  const body = {
+    url,
+    label: $('label').value.trim(),
+    max_pages: parseInt($('maxPages').value || '100', 10),
+    max_depth: parseInt($('maxDepth').value || '3', 10),
+    delay: parseFloat($('delay').value || '0.15'),
+    respect_robots: $('respectRobots').checked,
+    user_agent_preset: $('userAgentPreset').value,
+    custom_user_agent: $('customUserAgent').value.trim(),
+    exclude_patterns: $('excludePatterns').value,
+  };
+
+  const res = await fetch('/api/crawl', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  const data = await res.json();
+  if (data.error) {
+    $('ticker').textContent = 'Error: ' + data.error;
+    $('startBtn').disabled = false;
+    $('stopBtn').disabled = true;
+    return;
+  }
+  crawlId = data.crawl_id;
+  const params = new URLSearchParams(window.location.search);
+  params.set('crawl', crawlId);
+  history.replaceState(null, '', '?' + params.toString());
+  poll();
+}
+
+async function stopCrawl() {
+  if (!crawlId) return;
+  await fetch(`/api/stop/${crawlId}`, { method: 'POST' });
+}
+
+async function loadCrawlIntoView(id, data) {
+  crawlId = id;
+  pages = data.pages || [];
+  imageIssues = data.image_issues || [];
+  sitemapOrphans = data.sitemap_orphans || [];
+  sitemapFound = data.sitemap_found;
+  aiCrawlerAccess = data.ai_crawler_access || [];
+  llmsTxt = data.llms_txt || { found: false, size_bytes: 0, title: null, line_count: 0 };
+  lastMaxDepth = data.max_depth;
+  $('url').value = data.start_url || '';
+  $('label').value = data.label || '';
+  $('excludePatterns').value = (data.exclude_patterns || []).join('\n');
+
+  if (data.status === 'running') {
+    $('startBtn').disabled = true;
+    $('stopBtn').disabled = false;
+    $('exportBtn').disabled = true;
+    $('reportBtn').disabled = true;
+    $('tickerRow').classList.add('live');
+    poll();
+  } else {
+    $('startBtn').disabled = false;
+    $('stopBtn').disabled = true;
+    $('exportBtn').disabled = false;
+    $('reportBtn').disabled = false;
+    $('tickerRow').classList.remove('live');
+    const label = data.status === 'interrupted' ? 'Interrupted (server restarted mid-crawl)' : 'Done';
+    $('ticker').textContent = `${label} — ${pages.length} pages crawled.${uaNote(data.user_agent)}${excludedNote(data.excluded_count)}`;
+  }
+  render();
+}
+
+async function resumeIfCrawling() {
+  const params = new URLSearchParams(window.location.search);
+  const existingId = params.get('crawl');
+  if (!existingId) return;
+
+  const res = await fetch(`/api/status/${existingId}`);
+  if (!res.ok) {
+    // Unknown / expired crawl id — clear it and start fresh.
+    history.replaceState(null, '', window.location.pathname);
+    return;
+  }
+  const data = await res.json();
+  loadCrawlIntoView(existingId, data);
+}
+
+function poll() {
+  if (polling) clearInterval(polling);
+  polling = setInterval(async () => {
+    const res = await fetch(`/api/status/${crawlId}`);
+    const data = await res.json();
+    pages = data.pages || [];
+    imageIssues = data.image_issues || [];
+    sitemapOrphans = data.sitemap_orphans || [];
+    sitemapFound = data.sitemap_found;
+    aiCrawlerAccess = data.ai_crawler_access || [];
+    llmsTxt = data.llms_txt || { found: false, size_bytes: 0, title: null, line_count: 0 };
+    lastMaxDepth = data.max_depth;
+    $('statQueued').textContent = data.queued;
+    if (pages.length) {
+      const last = pages[pages.length - 1];
+      $('ticker').textContent = `[${last.status}] ${last.url}`;
+    }
+    render();
+    if (data.status === 'done') {
+      clearInterval(polling);
+      $('tickerRow').classList.remove('live');
+      $('ticker').textContent = `Done — ${pages.length} pages crawled.${uaNote(data.user_agent)}${excludedNote(data.excluded_count)}`;
+      $('startBtn').disabled = false;
+      $('stopBtn').disabled = true;
+      $('exportBtn').disabled = false;
+            $('reportBtn').disabled = false;
+    }
+  }, 900);
+}
+
+function jsonLdCell(p) {
+  if (!p.is_html) return '—';
+  if (p.json_ld_errors) return '<span class="badge bad">Invalid</span>';
+  if (!p.json_ld_count || !p.json_ld_types || !p.json_ld_types.length) return '<span class="badge blocked">None</span>';
+  const uniqueTypes = [...new Set(p.json_ld_types)];
+  return `<span class="badge ok">${escapeHtml(uniqueTypes.join(', '))}</span>`;
+}
+
+function canonicalCell(p) {
+  if (!p.is_html) return '—';
+  if (p.canonical_count > 1) {
+    return `<span class="badge redirect" title="${escapeHtml(p.canonical)}">${p.canonical_count} tags</span>`;
+  }
+  if (!p.canonical) return '<span class="badge blocked">None</span>';
+
+  let resolved = null;
+  try { resolved = new URL(p.canonical, p.url).href; } catch (e) {}
+  if (!resolved) return `<span class="badge bad" title="${escapeHtml(p.canonical)}">Unparseable</span>`;
+
+  const isSelf = normalizeUrlForCompare(resolved) === normalizeUrlForCompare(p.url);
+  let sameDomain = true;
+  try {
+    sameDomain = new URL(resolved).hostname.replace(/^www\./, '') === new URL(p.url).hostname.replace(/^www\./, '');
+  } catch (e) {}
+
+  if (!sameDomain) return `<span class="badge bad" title="${escapeHtml(resolved)}">Cross-domain</span>`;
+  if (isSelf) return `<span class="badge ok">Self</span>`;
+  return `<span class="badge redirect" title="${escapeHtml(resolved)}">→ ${escapeHtml(urlPath(resolved))}</span>`;
+}
+
+function computeStats() {
+  const broken = pages.filter(p => p.status === 'error' || (typeof p.status === 'number' && p.status >= 400)).length;
+  const redirects = pages.filter(p => typeof p.status === 'number' && p.status >= 300 && p.status < 400).length;
+  const missingTitle = pages.filter(p => p.is_html && !p.title).length;
+  const noJsonLd = pages.filter(p => p.is_html && !p.json_ld_errors && (!p.json_ld_count || !p.json_ld_types || !p.json_ld_types.length)).length;
+
+  const titleCounts = {};
+  pages.forEach(p => {
+    if (p.title) titleCounts[p.title] = (titleCounts[p.title] || 0) + 1;
+  });
+  const dupTitles = Object.values(titleCounts).filter(c => c > 1).length;
+
+  $('statCrawled').textContent = pages.length;
+  $('statBroken').textContent = broken;
+  $('statRedirects').textContent = redirects;
+  $('statMissingTitle').textContent = missingTitle;
+  $('statDupTitle').textContent = dupTitles;
+  $('statNoJsonLd').textContent = noJsonLd;
+  $('statOrphan').textContent = sitemapFound ? sitemapOrphans.length : '—';
+}
+
+const SLOW_MS = 1000;
+const LARGE_BYTES = 2 * 1024 * 1024;
+const SIMHASH_DUP_THRESHOLD = 4; // out of 48 bits — near-identical content
+
+function findDuplicateContentPairs() {
+  const candidates = pages.filter(p => p.is_html && p.simhash);
+  const flagged = new Set();
+  const pairs = [];
+
+  if (candidates.length <= 500) {
+    for (let i = 0; i < candidates.length; i++) {
+      for (let j = i + 1; j < candidates.length; j++) {
+        if (flagged.has(candidates[j].url)) continue;
+        if (hammingDistance(candidates[i].simhash, candidates[j].simhash) <= SIMHASH_DUP_THRESHOLD) {
+          pairs.push({ url: candidates[j].url, matches: candidates[i].url });
+          flagged.add(candidates[j].url);
+        }
+      }
+    }
+  } else {
+    // Large crawls: fall back to exact-match grouping only, to keep this fast.
+    const byHash = {};
+    candidates.forEach(p => {
+      (byHash[p.simhash] = byHash[p.simhash] || []).push(p.url);
+    });
+    Object.values(byHash).forEach(urls => {
+      if (urls.length > 1) {
+        for (let i = 1; i < urls.length; i++) pairs.push({ url: urls[i], matches: urls[0] });
+      }
+    });
+  }
+  return pairs;
+}
+
+function getIssues() {
+  const issues = [];
+  const titleCounts = {};
+  const descCounts = {};
+  pages.forEach(p => {
+    if (p.title) titleCounts[p.title] = (titleCounts[p.title] || 0) + 1;
+    if (p.meta_description) descCounts[p.meta_description] = (descCounts[p.meta_description] || 0) + 1;
+  });
+
+  pages.forEach(p => {
+    if (p.status === 'error') issues.push({ issue: 'Request failed', url: p.url, detail: p.status_text });
+    else if (typeof p.status === 'number' && p.status >= 400) issues.push({ issue: `Broken (${p.status})`, url: p.url, detail: p.status_text });
+    else if (typeof p.status === 'number' && p.status >= 300) issues.push({ issue: `Redirect (${p.status})`, url: p.url, detail: p.redirect_url || '' });
+
+    if (p.is_html) {
+      if (!p.title) issues.push({ issue: 'Missing title', url: p.url, detail: '' });
+      else if (p.title_length > 60) issues.push({ issue: 'Title too long', url: p.url, detail: `${p.title_length} chars` });
+      else if (p.title_length < 15) issues.push({ issue: 'Title too short', url: p.url, detail: `${p.title_length} chars` });
+      else if (titleCounts[p.title] > 1) issues.push({ issue: 'Duplicate title', url: p.url, detail: p.title });
+
+      if (!p.meta_description) issues.push({ issue: 'Missing meta description', url: p.url, detail: '' });
+      else if (p.meta_description_length > 160) issues.push({ issue: 'Meta description too long', url: p.url, detail: `${p.meta_description_length} chars` });
+      else if (descCounts[p.meta_description] > 1) issues.push({ issue: 'Duplicate meta description', url: p.url, detail: '' });
+
+      if (p.h1_count === 0) issues.push({ issue: 'Missing H1', url: p.url, detail: '' });
+      else if (p.h1_count > 1) issues.push({ issue: 'Multiple H1s', url: p.url, detail: `${p.h1_count} found` });
+
+      if (p.json_ld_errors) issues.push({ issue: 'Invalid JSON-LD', url: p.url, detail: 'Could not parse structured data' });
+      else if (!p.json_ld_count || !p.json_ld_types || !p.json_ld_types.length) issues.push({ issue: 'Missing JSON-LD', url: p.url, detail: '' });
+
+      if (p.images_missing_alt) issues.push({ issue: 'Images missing alt text', url: p.url, detail: `${p.images_missing_alt} of ${p.images_total}` });
+      if (p.images_broken) issues.push({ issue: 'Broken images on page', url: p.url, detail: `${p.images_broken} found` });
+      if (p.images_oversized) issues.push({ issue: 'Oversized images on page', url: p.url, detail: `${p.images_oversized} over 200KB` });
+
+      if (p.depth > 0 && p.incoming_links_count === 1) issues.push({ issue: 'Weakly linked page', url: p.url, detail: 'Only one internal link points here' });
+      if (lastMaxDepth !== null && lastMaxDepth !== undefined && p.depth >= lastMaxDepth && p.depth > 0) {
+        issues.push({ issue: 'At max crawl depth', url: p.url, detail: `depth ${p.depth} — site may go deeper than this crawl covered` });
+      }
+
+      if (p.response_time_ms > SLOW_MS) issues.push({ issue: 'Slow page', url: p.url, detail: `${p.response_time_ms} ms` });
+      if (p.size_bytes > LARGE_BYTES) issues.push({ issue: 'Large page', url: p.url, detail: `${(p.size_bytes / 1024 / 1024).toFixed(1)} MB` });
+
+      if (p.hreflang && p.hreflang.length) {
+        const codeToHrefs = {};
+        let hasSelfRef = false;
+        p.hreflang.forEach(h => {
+          (codeToHrefs[h.hreflang] = codeToHrefs[h.hreflang] || new Set()).add(h.href);
+          try {
+            if (new URL(h.href, p.url).href.replace(/\/$/, '') === new URL(p.url).href.replace(/\/$/, '')) hasSelfRef = true;
+          } catch (e) {}
+          if (!/^(x-default|[a-z]{2,3}(-[a-zA-Z0-9]{2,8})?)$/.test(h.hreflang)) {
+            issues.push({ issue: 'Invalid hreflang code', url: p.url, detail: h.hreflang });
+          }
+        });
+        Object.entries(codeToHrefs).forEach(([code, hrefs]) => {
+          if (hrefs.size > 1) issues.push({ issue: 'Conflicting hreflang tags', url: p.url, detail: `"${code}" points to ${hrefs.size} different URLs` });
+        });
+        if (!hasSelfRef) issues.push({ issue: 'Hreflang missing self-reference', url: p.url, detail: '' });
+      }
+
+      if (p.canonical_count > 1) {
+        issues.push({ issue: 'Multiple canonical tags', url: p.url, detail: `${p.canonical_count} found` });
+      }
+      if (!p.canonical) {
+        issues.push({ issue: 'Missing canonical tag', url: p.url, detail: '' });
+      } else {
+        let resolvedCanonical = null;
+        try { resolvedCanonical = new URL(p.canonical, p.url).href; } catch (e) {}
+        if (resolvedCanonical) {
+          let sameDomain = true;
+          try {
+            const canonicalHost = new URL(resolvedCanonical).hostname.replace(/^www\./, '');
+            const pageHost = new URL(p.url).hostname.replace(/^www\./, '');
+            sameDomain = canonicalHost === pageHost;
+          } catch (e) {}
+
+          const isSelf = normalizeUrlForCompare(resolvedCanonical) === normalizeUrlForCompare(p.url);
+
+          if (!sameDomain) {
+            issues.push({ issue: 'Cross-domain canonical', url: p.url, detail: `points to ${resolvedCanonical}` });
+          } else if (!isSelf) {
+            issues.push({ issue: 'Non-self-referencing canonical', url: p.url, detail: `points to ${resolvedCanonical}` });
+
+            const targetPage = pages.find(pp => normalizeUrlForCompare(pp.url) === normalizeUrlForCompare(resolvedCanonical));
+            if (targetPage) {
+              if (targetPage.status === 'error' || (typeof targetPage.status === 'number' && targetPage.status >= 400)) {
+                issues.push({ issue: 'Canonical points to broken page', url: p.url, detail: `target: ${resolvedCanonical} (${targetPage.status})` });
+              }
+              if (targetPage.canonical) {
+                let targetResolved = null;
+                try { targetResolved = new URL(targetPage.canonical, targetPage.url).href; } catch (e) {}
+                if (targetResolved && normalizeUrlForCompare(targetResolved) !== normalizeUrlForCompare(targetPage.url)) {
+                  issues.push({ issue: 'Canonical chain', url: p.url, detail: `${urlPath(p.url)} → ${urlPath(resolvedCanonical)} → ${urlPath(targetResolved)}` });
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  });
+
+  findDuplicateContentPairs().forEach(pair => {
+    issues.push({ issue: 'Near-duplicate content', url: pair.url, detail: `similar to ${pair.matches}` });
+  });
+
+  if (sitemapFound) {
+    sitemapOrphans.forEach(url => {
+      issues.push({ issue: 'Orphan page (sitemap only)', url, detail: 'Listed in sitemap.xml but no internal link leads here' });
+    });
+  }
+
+  const blockedBots = aiCrawlerAccess.filter(b => b.status === 'blocked');
+  if (blockedBots.length) {
+    issues.push({
+      issue: 'AI crawlers blocked',
+      url: '(site-wide, via robots.txt)',
+      detail: blockedBots.map(b => b.bot).join(', '),
+    });
+  }
+
+  return issues;
+}
+
+function render() {
+  computeStats();
+  if (currentTab === 'pages') renderPages();
+  if (currentTab === 'issues') renderIssues();
+  if (currentTab === 'images') renderImages();
+  if (currentTab === 'structure') renderStructure();
+  if (currentTab === 'aiaccess') renderAiAccess();
+}
+
+function renderPages() {
+  let rows = pages.slice();
+  if (currentFilter !== 'all') {
+    rows = rows.filter(p => statusClass(p.status) === currentFilter);
+  }
+  if (sortKey) {
+    rows.sort((a, b) => {
+      let av = a[sortKey], bv = b[sortKey];
+      if (av === null || av === undefined) av = '';
+      if (bv === null || bv === undefined) bv = '';
+      if (typeof av === 'number' && typeof bv === 'number') return (av - bv) * sortDir;
+      return String(av).localeCompare(String(bv)) * sortDir;
+    });
+  }
+
+  $('pagesEmpty').style.display = rows.length ? 'none' : '';
+  $('pagesBody').innerHTML = rows.map(p => `
+    <tr>
+      <td>${p.depth}</td>
+      <td><span class="badge ${statusClass(p.status)}">${escapeHtml(p.status)}</span></td>
+      <td class="url-cell" title="${escapeHtml(p.url)}">${escapeHtml(p.url)}</td>
+      <td class="url-cell" title="${escapeHtml(p.title)}">${escapeHtml(p.title) || '—'}</td>
+      <td>${p.title_length || '—'}</td>
+      <td>${p.meta_description_length || '—'}</td>
+      <td>${p.is_html ? p.h1_count : '—'}</td>
+      <td>${p.is_html ? p.word_count : '—'}</td>
+      <td>${canonicalCell(p)}</td>
+      <td>${jsonLdCell(p)}</td>
+      <td>${p.is_html ? p.internal_links_count : '—'}</td>
+      <td>${p.is_html ? p.external_links_count : '—'}</td>
+      <td>${p.is_html ? (p.depth > 0 ? (p.incoming_links_count || '<span class="badge blocked">0</span>') : '—') : '—'}</td>
+      <td>${p.size_bytes ? (p.size_bytes / 1024).toFixed(1) : '—'}</td>
+      <td>${p.response_time_ms}</td>
+    </tr>
+  `).join('');
+}
+
+function renderIssues() {
+  const issues = getIssues();
+  $('issuesEmpty').style.display = issues.length ? 'none' : '';
+  $('issuesBody').innerHTML = issues.map(i => `
+    <tr>
+      <td><span class="badge ${i.issue.includes('Broken') || i.issue.includes('failed') || i.issue.includes('Invalid') ? 'bad' : i.issue.includes('Redirect') ? 'redirect' : 'blocked'}">${escapeHtml(i.issue)}</span></td>
+      <td class="url-cell" title="${escapeHtml(i.url)}">${escapeHtml(i.url)}</td>
+      <td>${escapeHtml(i.detail)}</td>
+    </tr>
+  `).join('');
+}
+
+function renderImages() {
+  $('imagesEmpty').style.display = imageIssues.length ? 'none' : '';
+  $('imagesBody').innerHTML = imageIssues.map(i => `
+    <tr>
+      <td class="url-cell" title="${escapeHtml(i.page_url)}">${escapeHtml(i.page_url)}</td>
+      <td class="url-cell" title="${escapeHtml(i.image_src)}">${escapeHtml(i.image_src)}</td>
+      <td><span class="badge ${i.issue.includes('Broken') ? 'bad' : i.issue.includes('Oversized') ? 'redirect' : 'blocked'}">${escapeHtml(i.issue)}</span></td>
+    </tr>
+  `).join('');
+}
+
+function renderAiAccess() {
+  if (llmsTxt.found) {
+    $('llmsTxtPanel').innerHTML = `
+      <span class="badge ok">llms.txt found</span>
+      &nbsp; ${escapeHtml(llmsTxt.title) || ''} — ${llmsTxt.line_count} lines, ${(llmsTxt.size_bytes / 1024).toFixed(1)} KB
+    `;
+  } else {
+    $('llmsTxtPanel').innerHTML = `<span class="badge blocked">No llms.txt found</span> — this emerging standard helps AI tools understand a site; consider adding one.`;
+  }
+
+  $('aiAccessBody').innerHTML = aiCrawlerAccess.map(b => `
+    <tr>
+      <td>${escapeHtml(b.bot)}</td>
+      <td><span class="badge ${b.status === 'blocked' ? 'bad' : b.status === 'partial' ? 'redirect' : 'ok'}">${escapeHtml(b.status)}</span></td>
+      <td style="color:var(--text-dim);">${b.via_wildcard ? 'via "*" rule' : 'named directly'}</td>
+    </tr>
+  `).join('');
+}
+
+function renderStructure() {
+  if (!pages.length) { $('treeBody').textContent = 'Crawl a site to see its structure.'; return; }
+  const root = {};
+  pages.forEach(p => {
+    try {
+      const u = new URL(p.url);
+      const parts = u.pathname.split('/').filter(Boolean);
+      let node = root;
+      parts.forEach(part => {
+        node.children = node.children || {};
+        node.children[part] = node.children[part] || {};
+        node = node.children[part];
+      });
+      node.__page = p;
+    } catch (e) {}
+  });
+
+  function renderNode(node, name, depthPrefix) {
+    let html = '';
+    if (name !== null) {
+      const p = node.__page;
+      const badge = p ? `<span class="badge ${statusClass(p.status)}">${escapeHtml(p.status)}</span>` : '';
+      const weakBadge = (p && p.depth > 0 && p.incoming_links_count === 1) ? '<span class="badge blocked">weak link</span>' : '';
+      html += `<div class="tree-row"><span class="tree-indent">${depthPrefix}</span><span>/${escapeHtml(name)}</span> ${badge} ${weakBadge}</div>`;
+    }
+    if (node.children) {
+      Object.keys(node.children).sort().forEach(key => {
+        html += renderNode(node.children[key], key, depthPrefix + '  ├─');
+      });
+    }
+    return html;
+  }
+
+  $('treeBody').innerHTML = `<div class="tree-row">/ (root)</div>` + renderNode(root, null, '  ├─');
+}
+
+$('url').addEventListener('keydown', (e) => { if (e.key === 'Enter') startCrawl(); });
+
+const ALL_VIEWS = ['newCrawlView', 'historyView', 'diffView', 'schedulesView', 'changelogView'];
+function hideAllViews() {
+  ALL_VIEWS.forEach(id => { $(id).style.display = 'none'; });
+}
+
+function showHistoryView() {
+  hideAllViews();
+  $('historyView').style.display = '';
+  loadHistory();
+}
+
+function showNewCrawlView() {
+  hideAllViews();
+  $('newCrawlView').style.display = '';
+}
+
+function showSchedulesView() {
+  hideAllViews();
+  $('schedulesView').style.display = '';
+  loadSchedules();
+}
+
+$('historyNavBtn').addEventListener('click', showHistoryView);
+$('newCrawlNavBtn').addEventListener('click', showNewCrawlView);
+$('schedulesNavBtn').addEventListener('click', showSchedulesView);
+$('compareBtn').addEventListener('click', () => {
+  if (compareSelection.length !== 2) return;
+  const sorted = [...compareSelection].sort((a, b) => {
+    const ca = historyCrawlsCache.find(c => c.id === a);
+    const cb = historyCrawlsCache.find(c => c.id === b);
+    return (ca ? ca.started_at : 0) - (cb ? cb.started_at : 0);
+  });
+  showDiffView(sorted[0], sorted[1]);
+});
+$('backToHistoryBtn').addEventListener('click', showHistoryView);
+$('backToSchedulesBtn').addEventListener('click', showSchedulesView);
+
+function fmtVal(v) {
+  if (v === null || v === undefined || v === '') return '<span style="color:var(--text-dim)">—</span>';
+  return escapeHtml(v);
+}
+
+function urlPath(url) {
+  try { return new URL(url).pathname || '/'; } catch (e) { return url; }
+}
+
+async function showDiffView(idA, idB) {
+  hideAllViews();
+  $('diffView').style.display = '';
+  $('diffHeader').textContent = 'Loading comparison…';
+  $('diffStats').innerHTML = '';
+  $('diffSections').innerHTML = '';
+
+  const res = await fetch(`/api/diff/${idA}/${idB}`);
+  const data = await res.json();
+  if (data.error) {
+    $('diffHeader').textContent = 'Error: ' + data.error;
+    return;
+  }
+
+  const labelA = data.crawl_a.label || data.crawl_a.start_url;
+  const labelB = data.crawl_b.label || data.crawl_b.start_url;
+  $('diffHeader').textContent = `Comparing "${labelA}" (${timeAgo(data.crawl_a.started_at)}) → "${labelB}" (${timeAgo(data.crawl_b.started_at)})`;
+
+  const s = data.summary;
+  $('diffStats').innerHTML = `
+    <div class="stat"><div class="n">${s.added_count}</div><div class="l">New pages</div></div>
+    <div class="stat"><div class="n">${s.removed_count}</div><div class="l">Removed pages</div></div>
+    <div class="stat"><div class="n">${s.changed_count}</div><div class="l">Changed pages</div></div>
+    <div class="stat bad"><div class="n">${s.newly_broken_count}</div><div class="l">Newly broken</div></div>
+    <div class="stat"><div class="n">${s.newly_fixed_count}</div><div class="l">Newly fixed</div></div>
+    <div class="stat bad"><div class="n">${s.broken_before} → ${s.broken_after}</div><div class="l">Broken links</div></div>
+  `;
+
+  let html = '';
+
+  if (data.newly_broken.length) {
+    html += `<h3 style="margin:24px 0 8px; font-size:14px;">Newly broken</h3><div class="table-wrap"><table><tbody>`;
+    html += data.newly_broken.map(u => `<tr><td class="url-cell">${escapeHtml(u)}</td></tr>`).join('');
+    html += `</tbody></table></div>`;
+  }
+  if (data.newly_fixed.length) {
+    html += `<h3 style="margin:24px 0 8px; font-size:14px;">Newly fixed</h3><div class="table-wrap"><table><tbody>`;
+    html += data.newly_fixed.map(u => `<tr><td class="url-cell">${escapeHtml(u)}</td></tr>`).join('');
+    html += `</tbody></table></div>`;
+  }
+  if (data.added.length) {
+    html += `<h3 style="margin:24px 0 8px; font-size:14px;">New pages (${data.added.length})</h3><div class="table-wrap"><table><tbody>`;
+    html += data.added.map(u => `<tr><td class="url-cell">${escapeHtml(u)}</td></tr>`).join('');
+    html += `</tbody></table></div>`;
+  }
+  if (data.removed.length) {
+    html += `<h3 style="margin:24px 0 8px; font-size:14px;">Removed pages (${data.removed.length})</h3><div class="table-wrap"><table><tbody>`;
+    html += data.removed.map(u => `<tr><td class="url-cell">${escapeHtml(u)}</td></tr>`).join('');
+    html += `</tbody></table></div>`;
+  }
+  if (data.changed.length) {
+    html += `<h3 style="margin:24px 0 8px; font-size:14px;">Changed pages (${data.changed.length})</h3>`;
+    html += `<div class="table-wrap"><table><thead><tr><th>URL</th><th>Field</th><th>Before</th><th>After</th></tr></thead><tbody>`;
+    data.changed.forEach(c => {
+      Object.entries(c.changes).forEach(([field, vals]) => {
+        html += `<tr><td class="url-cell" title="${escapeHtml(c.url)}">${escapeHtml(urlPath(c.url))}</td><td>${escapeHtml(field)}</td><td>${fmtVal(vals.before)}</td><td>${fmtVal(vals.after)}</td></tr>`;
+      });
+    });
+    html += `</tbody></table></div>`;
+  }
+  if (!data.added.length && !data.removed.length && !data.changed.length) {
+    html += `<div class="empty">No differences found between these two crawls.</div>`;
+  }
+
+  $('diffSections').innerHTML = html;
+}
+
+function timeAgo(unixSeconds) {
+  if (!unixSeconds) return '—';
+  const diffMs = Date.now() - unixSeconds * 1000;
+  const mins = Math.floor(diffMs / 60000);
+  if (mins < 1) return 'just now';
+  if (mins < 60) return `${mins}m ago`;
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return `${hours}h ago`;
+  const days = Math.floor(hours / 24);
+  return `${days}d ago`;
+}
+
+let compareSelection = [];
+let historyCrawlsCache = [];
+
+async function loadHistory() {
+  const res = await fetch('/api/crawls');
+  const data = await res.json();
+  const crawls = data.crawls || [];
+  historyCrawlsCache = crawls;
+  $('historyEmpty').style.display = crawls.length ? 'none' : '';
+  $('historyBody').innerHTML = crawls.map(c => `
+    <tr>
+      <td><input type="checkbox" class="compareCheck" data-id="${c.id}" ${compareSelection.includes(c.id) ? 'checked' : ''}></td>
+      <td class="url-cell" title="${escapeHtml(c.start_url)}">${escapeHtml(c.label || c.start_url)}</td>
+      <td>${timeAgo(c.started_at)}</td>
+      <td><span class="badge ${c.status === 'done' ? 'ok' : c.status === 'running' ? 'redirect' : 'bad'}">${escapeHtml(c.status)}</span></td>
+      <td>${c.page_count}</td>
+      <td style="white-space:nowrap;">
+        <button class="ghost-btn" style="padding:5px 10px; font-size:12px;" onclick="viewFromHistory('${c.id}')">View</button>
+        <button class="ghost-btn" style="padding:5px 10px; font-size:12px;" onclick="window.open('/report/${c.id}', '_blank')">Report</button>
+        <button class="ghost-btn" style="padding:5px 10px; font-size:12px;" onclick="window.location.href='/api/export/${c.id}'">CSV</button>
+        <button class="ghost-btn" style="padding:5px 10px; font-size:12px; border-color:var(--bad); color:var(--bad);" onclick="deleteFromHistory('${c.id}')">Delete</button>
+      </td>
+    </tr>
+  `).join('');
+
+  document.querySelectorAll('.compareCheck').forEach(cb => {
+    cb.addEventListener('change', () => {
+      const id = cb.dataset.id;
+      if (cb.checked) {
+        if (compareSelection.length >= 2) {
+          // Bump the oldest selection so there are never more than 2 checked.
+          const dropped = compareSelection.shift();
+          const droppedBox = document.querySelector(`.compareCheck[data-id="${dropped}"]`);
+          if (droppedBox) droppedBox.checked = false;
+        }
+        compareSelection.push(id);
+      } else {
+        compareSelection = compareSelection.filter(x => x !== id);
+      }
+      $('compareBtn').disabled = compareSelection.length !== 2;
+    });
+  });
+  $('compareBtn').disabled = compareSelection.length !== 2;
+}
+
+async function viewFromHistory(id) {
+  const res = await fetch(`/api/status/${id}`);
+  if (!res.ok) { loadHistory(); return; }
+  const data = await res.json();
+  const params = new URLSearchParams(window.location.search);
+  params.set('crawl', id);
+  history.replaceState(null, '', '?' + params.toString());
+  showNewCrawlView();
+  loadCrawlIntoView(id, data);
+}
+
+async function deleteFromHistory(id) {
+  if (!confirm('Delete this saved crawl? This can\'t be undone.')) return;
+  await fetch(`/api/crawl/${id}`, { method: 'DELETE' });
+  loadHistory();
+}
+
+function frequencyLabel(hours) {
+  if (hours === 1) return 'Every hour';
+  if (hours === 6) return 'Every 6 hours';
+  if (hours === 24) return 'Every day';
+  if (hours === 168) return 'Every week';
+  if (hours === 720) return 'Every 30 days';
+  return `Every ${hours}h`;
+}
+
+function timeUntil(unixSeconds) {
+  if (!unixSeconds) return '—';
+  const diffMs = unixSeconds * 1000 - Date.now();
+  if (diffMs <= 0) return 'due any moment';
+  const mins = Math.round(diffMs / 60000);
+  if (mins < 60) return `in ${mins}m`;
+  const hours = Math.round(mins / 60);
+  if (hours < 48) return `in ${hours}h`;
+  return `in ${Math.round(hours / 24)}d`;
+}
+
+$('createScheduleBtn').addEventListener('click', async () => {
+  const url = $('schedUrl').value.trim();
+  if (!url) { $('schedUrl').focus(); return; }
+  await fetch('/api/schedules', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      url,
+      label: $('schedLabel').value.trim(),
+      frequency_hours: parseFloat($('schedFrequency').value),
+      max_pages: parseInt($('schedMaxPages').value || '100', 10),
+      max_depth: parseInt($('schedMaxDepth').value || '3', 10),
+      delay: parseFloat($('schedDelay').value || '0.15'),
+      respect_robots: $('schedRespectRobots').checked,
+    }),
+  });
+  $('schedUrl').value = '';
+  $('schedLabel').value = '';
+  loadSchedules();
+});
+
+async function loadSchedules() {
+  const res = await fetch('/api/schedules');
+  const data = await res.json();
+  const schedules = data.schedules || [];
+  $('schedulesEmpty').style.display = schedules.length ? 'none' : '';
+  $('schedulesBody').innerHTML = schedules.map(s => `
+    <tr>
+      <td class="url-cell" title="${escapeHtml(s.url)}">${escapeHtml(s.label || s.url)}</td>
+      <td>${frequencyLabel(s.frequency_hours)}</td>
+      <td>${timeUntil(s.next_run_at)}</td>
+      <td>${s.last_status ? `<span class="badge ${s.last_status === 'done' ? 'ok' : s.last_status === 'running' ? 'redirect' : 'bad'}">${escapeHtml(s.last_status)}</span> ${timeAgo(s.last_started_at)}` : '<span style="color:var(--text-dim)">never run yet</span>'}</td>
+      <td style="white-space:nowrap;">
+        <button class="ghost-btn" style="padding:5px 10px; font-size:12px;" onclick="runScheduleNow('${s.id}')">Run now</button>
+        <button class="ghost-btn" style="padding:5px 10px; font-size:12px;" onclick="showChangelogView('${s.id}', '${escapeHtml(s.label || s.url).replace(/'/g, "\\'")}')">Changelog</button>
+        <button class="ghost-btn" style="padding:5px 10px; font-size:12px; border-color:var(--bad); color:var(--bad);" onclick="deleteSchedule('${s.id}')">Delete</button>
+      </td>
+    </tr>
+  `).join('');
+}
+
+async function runScheduleNow(id) {
+  await fetch(`/api/schedules/${id}/run_now`, { method: 'POST' });
+  loadSchedules();
+}
+
+async function deleteSchedule(id) {
+  if (!confirm('Delete this recurring crawl? This can\'t be undone.')) return;
+  await fetch(`/api/schedules/${id}`, { method: 'DELETE' });
+  loadSchedules();
+}
+
+async function showChangelogView(scheduleId, label) {
+  hideAllViews();
+  $('changelogView').style.display = '';
+  $('changelogHeader').textContent = `Changelog — ${label}`;
+  $('changelogBody').innerHTML = '';
+
+  const res = await fetch(`/api/changelog/${scheduleId}`);
+  const data = await res.json();
+  const entries = data.changelog || [];
+
+  $('changelogEmpty').style.display = entries.length ? 'none' : '';
+  if (!entries.length) return;
+
+  $('changelogBody').innerHTML = entries.slice().reverse().map(e => {
+    const s = e.summary;
+    return `
+      <div class="panel">
+        <div class="tagline" style="margin-bottom:12px;">${timeAgo(e.from_started_at)} → ${timeAgo(e.to_started_at)}</div>
+        <div class="stats" style="grid-template-columns: repeat(6, 1fr);">
+          <div class="stat"><div class="n">${s.added_count}</div><div class="l">New pages</div></div>
+          <div class="stat"><div class="n">${s.removed_count}</div><div class="l">Removed pages</div></div>
+          <div class="stat"><div class="n">${s.changed_count}</div><div class="l">Changed pages</div></div>
+          <div class="stat bad"><div class="n">${s.newly_broken_count}</div><div class="l">Newly broken</div></div>
+          <div class="stat"><div class="n">${s.newly_fixed_count}</div><div class="l">Newly fixed</div></div>
+          <div class="stat bad"><div class="n">${s.broken_before} → ${s.broken_after}</div><div class="l">Broken links</div></div>
+        </div>
+      </div>
+    `;
+  }).join('');
+}
+
+async function loadUserAgentPresets() {
+  const res = await fetch('/api/user-agents');
+  const data = await res.json();
+  const select = $('userAgentPreset');
+  select.innerHTML = Object.entries(data.presets).map(([key, label]) =>
+    `<option value="${key}" ${key === data.default ? 'selected' : ''}>${escapeHtml(label)}</option>`
+  ).join('');
+}
+
+$('userAgentPreset').addEventListener('change', () => {
+  $('customUserAgentField').style.display = $('userAgentPreset').value === 'custom' ? '' : 'none';
+});
+
+loadUserAgentPresets();
+resumeIfCrawling();
+
+</script>
+</body>
+</html>
