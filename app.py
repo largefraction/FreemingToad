@@ -1,4 +1,5 @@
 import csv
+import gzip
 import hashlib
 import io
 import json
@@ -10,6 +11,7 @@ import time
 import uuid
 import xml.etree.ElementTree as ET
 from collections import Counter, defaultdict, deque
+from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urljoin, urlparse
 from urllib.robotparser import RobotFileParser
 
@@ -80,6 +82,17 @@ IMAGE_SIZE_LIMIT_BYTES = 200 * 1024  # flag images heavier than this
 MAX_IMAGE_CHECKS = 300  # cap unique images actually fetched per crawl, for speed/politeness
 MAX_IMAGE_ISSUES = 500  # cap stored issue rows so a bad site can't blow up memory
 
+# Redirects are followed hop by hop (not auto-followed) so every 3xx is
+# recorded as its own row, the same way Screaming Frog reports them.
+MAX_REDIRECT_HOPS = 10
+
+# External link checking: each unique external URL is requested once per crawl.
+MAX_EXTERNAL_CHECKS = 500
+EXTERNAL_CHECK_WORKERS = 8
+MAX_EXTERNAL_SOURCES = 5  # referring pages kept per external URL, for the issue detail
+# Statuses that usually mean "this site blocks bots", not "this link is dead".
+BOT_BLOCK_STATUSES = {401, 403, 429, 999}
+
 SIMHASH_BITS = 48  # kept under 53 bits so it's safe as a plain JS number
 
 # --- Persistence -------------------------------------------------------
@@ -141,6 +154,13 @@ def init_db():
                 created_at REAL
             )
         """)
+        # Migration-safe: schedules created before these columns existed fall
+        # back to the default user-agent and no exclusions.
+        for col in ("user_agent TEXT", "exclude_patterns TEXT"):
+            try:
+                conn.execute(f"ALTER TABLE schedules ADD COLUMN {col}")
+            except sqlite3.OperationalError:
+                pass  # column already exists
 
         # Any crawl still marked "running" from before a restart can no
         # longer actually be running (its background thread is gone).
@@ -163,6 +183,9 @@ def save_crawl_to_db(crawl_id, state):
         "user_agent": state.get("user_agent", DEFAULT_USER_AGENT),
         "exclude_patterns": state.get("exclude_patterns", []),
         "excluded_count": state.get("excluded_count", 0),
+        "external_link_issues": state.get("external_link_issues", []),
+        "external_total": state.get("external_total", 0),
+        "external_checked": state.get("external_checked", 0),
     })
     with DB_LOCK:
         conn = get_db()
@@ -232,6 +255,10 @@ def load_crawl_from_db(crawl_id):
         "user_agent": data.get("user_agent", DEFAULT_USER_AGENT),
         "exclude_patterns": data.get("exclude_patterns", []),
         "excluded_count": data.get("excluded_count", 0),
+        "external_link_issues": data.get("external_link_issues", []),
+        "external_total": data.get("external_total", 0),
+        "external_checked": data.get("external_checked", 0),
+        "phase": None,
         "schedule_id": row["schedule_id"],
     }
 
@@ -521,10 +548,21 @@ def fetch_sitemap_urls(session, start_url, root_netloc):
         fetched.add(sitemap_url)
         try:
             resp = session.get(sitemap_url, timeout=TIMEOUT)
-            if not resp.ok or "xml" not in resp.headers.get("Content-Type", "") and not resp.text.strip().startswith("<?xml"):
-                if "<urlset" not in resp.text and "<sitemapindex" not in resp.text:
+            if not resp.ok:
+                continue
+            content = resp.content
+            # A sitemap.xml.gz file is gzipped on disk (separate from HTTP
+            # Content-Encoding, which requests already undoes), so check the
+            # gzip magic bytes and decompress it ourselves.
+            if content[:2] == b"\x1f\x8b":
+                try:
+                    content = gzip.decompress(content)
+                except (OSError, EOFError):
                     continue
-            root = ET.fromstring(resp.content)
+            text = content.decode("utf-8", errors="ignore")
+            if "<urlset" not in text and "<sitemapindex" not in text:
+                continue
+            root = ET.fromstring(content)
             tag = root.tag.lower()
             # namespace-agnostic: strip "{...}" prefix
             local_tag = tag.split("}")[-1]
@@ -646,6 +684,142 @@ def fetch_llms_txt(session, start_url):
     return {"found": False, "size_bytes": 0, "title": None, "line_count": 0}
 
 
+def fetch_with_redirects(session, url):
+    """GET a URL without auto-following redirects. If it redirects, walk the
+    chain hop by hop so chains and loops can be reported. Returns
+    (response, chain, loop). chain lists every hop as {"url", "status"},
+    starting with the requested URL; it has one entry when there's no redirect."""
+    resp = session.get(url, timeout=TIMEOUT, allow_redirects=False)
+    chain = [{"url": url, "status": resp.status_code}]
+    loop = False
+    if not resp.is_redirect:
+        return resp, chain, loop
+
+    seen = {normalize_url(url)}
+    current = resp
+    while current.is_redirect and len(chain) <= MAX_REDIRECT_HOPS:
+        next_url = urljoin(current.url, current.headers.get("Location", ""))
+        if normalize_url(next_url) in seen:
+            loop = True
+            chain.append({"url": next_url, "status": "loop"})
+            break
+        seen.add(normalize_url(next_url))
+        try:
+            # stream=True: only status and headers are needed for the hop
+            current = session.get(next_url, timeout=TIMEOUT, allow_redirects=False, stream=True)
+            current.close()
+            chain.append({"url": next_url, "status": current.status_code})
+        except requests.exceptions.RequestException:
+            chain.append({"url": next_url, "status": "error"})
+            break
+    return resp, chain, loop
+
+
+ROBOTS_DIRECTIVES = {
+    "all", "noindex", "nofollow", "none", "noarchive", "nosnippet", "notranslate",
+    "noimageindex", "max-snippet", "max-image-preview", "max-video-preview",
+    "unavailable_after", "indexifembedded", "index", "follow",
+}
+
+
+def robots_directives(value, user_agent):
+    """Turn a meta robots / X-Robots-Tag value into a set of directives that
+    apply to the crawl's user-agent. Handles bot-scoped values such as
+    "googlebot: noindex" (applied only if that bot name is in the user-agent)."""
+    found = set()
+    if not value:
+        return found
+    ua = (user_agent or "").lower()
+    scope = None
+    for part in value.split(","):
+        part = part.strip().lower()
+        m = re.match(r"^([a-z0-9_.-]+)\s*:\s*(.*)$", part)
+        if m and m.group(1) not in ROBOTS_DIRECTIVES:
+            scope, part = m.group(1), m.group(2).strip()
+        if scope is not None and scope not in ua:
+            continue
+        token = part.split(":", 1)[0].strip()
+        if token:
+            found.add(token)
+    return found
+
+
+def compute_indexability(page, user_agent):
+    """Return (indexable, reason). indexable is None for non-HTML resources,
+    which Freeming Toad doesn't judge."""
+    status = page.get("status")
+    if status == "blocked":
+        return False, "Blocked by robots.txt"
+    if status == "error":
+        return False, "Request failed"
+    if isinstance(status, int):
+        if 300 <= status < 400:
+            return False, "Redirected"
+        if 400 <= status < 500:
+            return False, "Client error"
+        if status >= 500:
+            return False, "Server error"
+    if not page.get("is_html"):
+        return None, "Non-HTML"
+
+    meta = robots_directives(page.get("robots_meta"), user_agent)
+    header = robots_directives(page.get("x_robots_tag"), user_agent)
+    if "noindex" in meta or "none" in meta:
+        return False, "noindex (meta robots)"
+    if "noindex" in header or "none" in header:
+        return False, "noindex (X-Robots-Tag)"
+
+    if page.get("canonical"):
+        try:
+            target = normalize_url(urljoin(page["url"], page["canonical"]))
+            if target != normalize_url(page["url"]):
+                return False, "Canonicalized"
+        except ValueError:
+            pass
+    return True, "Indexable"
+
+
+def check_external_url(url, user_agent):
+    """HEAD an external URL, falling back to a streamed GET when HEAD is
+    refused or errors (plenty of servers mishandle HEAD). Uses plain requests
+    calls, not a shared Session, because this runs across threads."""
+    headers = {"User-Agent": user_agent}
+    try:
+        resp = requests.head(url, headers=headers, timeout=TIMEOUT, allow_redirects=True)
+        if resp.status_code >= 400:
+            resp = requests.get(url, headers=headers, timeout=TIMEOUT, allow_redirects=True, stream=True)
+            resp.close()
+        return resp.status_code
+    except requests.exceptions.RequestException:
+        return "error"
+
+
+def check_external_links(state, user_agent):
+    external = state["external_links"]
+    urls = list(external.keys())[:MAX_EXTERNAL_CHECKS]
+    state["external_total"] = len(external)
+    state["external_checked"] = 0
+    issues = []
+
+    def work(url):
+        return url, check_external_url(url, user_agent)
+
+    with ThreadPoolExecutor(max_workers=EXTERNAL_CHECK_WORKERS) as pool:
+        for url, status in pool.map(work, urls):
+            state["external_checked"] += 1
+            if status == "error" or (isinstance(status, int) and status >= 400):
+                sources = sorted(external[url])
+                blocked = isinstance(status, int) and status in BOT_BLOCK_STATUSES
+                issues.append({
+                    "link_url": url,
+                    "status": status,
+                    "issue": "External link blocked crawler" if blocked else "Broken external link",
+                    "found_on": sources[:MAX_EXTERNAL_SOURCES],
+                    "found_on_count": len(sources),
+                })
+    state["external_link_issues"] = issues
+
+
 def crawl_worker(crawl_id, start_url, max_pages, max_depth, respect_robots, delay,
                   user_agent=DEFAULT_USER_AGENT, exclude_patterns=None):
     state = CRAWLS[crawl_id]
@@ -694,6 +868,9 @@ def crawl_worker(crawl_id, start_url, max_pages, max_depth, respect_robots, dela
         "hreflang": [], "html_lang": None, "simhash": 0,
         "images_total": 0, "images_missing_alt": 0, "images_broken": 0, "images_oversized": 0,
         "incoming_links_count": 0,
+        "x_robots_tag": None, "redirect_chain": [], "redirect_hops": 0,
+        "redirect_loop": False, "final_url": None, "final_status": None,
+        "indexable": None, "indexability_reason": None,
     }
 
     while queue and len(state["pages"]) < max_pages and not state["stop"]:
@@ -709,6 +886,8 @@ def crawl_worker(crawl_id, start_url, max_pages, max_depth, respect_robots, dela
                         "depth": depth, "referrer": referrer, "is_html": False,
                         "redirect_url": None, **empty_page_defaults,
                     })
+                    state["pages"][-1]["indexable"], state["pages"][-1]["indexability_reason"] = \
+                        compute_indexability(state["pages"][-1], user_agent)
                     continue
             except Exception:
                 pass
@@ -722,18 +901,38 @@ def crawl_worker(crawl_id, start_url, max_pages, max_depth, respect_robots, dela
             **empty_page_defaults,
         }
         try:
-            resp = session.get(url, timeout=TIMEOUT, allow_redirects=True)
+            resp, chain, loop = fetch_with_redirects(session, url)
             elapsed_ms = int((time.time() - start) * 1000)
             page["response_time_ms"] = elapsed_ms
             page["status"] = resp.status_code
             page["status_text"] = resp.reason or ""
             page["content_type"] = resp.headers.get("Content-Type", "").split(";")[0]
             page["size_bytes"] = len(resp.content)
+            page["x_robots_tag"] = resp.headers.get("X-Robots-Tag")
 
-            if resp.history:
-                page["redirect_url"] = resp.url
+            if resp.is_redirect:
+                # Record the redirect as its own row (not the destination's
+                # content) and queue the target so it's crawled under its own URL.
+                target = chain[1]["url"]
+                page["redirect_url"] = target
+                page["redirect_chain"] = chain
+                page["redirect_hops"] = len(chain) - 1
+                page["redirect_loop"] = loop
+                page["final_url"] = chain[-1]["url"]
+                page["final_status"] = chain[-1]["status"]
 
-            is_html = "text/html" in page["content_type"]
+                target_norm = normalize_url(target)
+                target_parsed = urlparse(target_norm)
+                if target_parsed.scheme in ("http", "https") and same_site(target_parsed.netloc, root_netloc):
+                    state["incoming_links"][target_norm].add(url)
+                    if is_excluded(target_norm, compiled_excludes):
+                        state["excluded_count"] = state.get("excluded_count", 0) + 1
+                    elif target_norm not in visited and len(visited) < max_pages * 3:
+                        # Same depth: following a redirect isn't a click deeper.
+                        visited.add(target_norm)
+                        queue.append((target_norm, depth, url))
+
+            is_html = "text/html" in page["content_type"] and not resp.is_redirect
             page["is_html"] = is_html
 
             soup = None
@@ -769,6 +968,9 @@ def crawl_worker(crawl_id, start_url, max_pages, max_depth, respect_robots, dela
                             queue.append((link_norm, depth + 1, url))
                     else:
                         external += 1
+                        ext = state["external_links"]
+                        if link_norm in ext or len(ext) < MAX_EXTERNAL_CHECKS:
+                            ext[link_norm].add(url)
                 page["internal_links_count"] = internal
                 page["external_links_count"] = external
 
@@ -777,6 +979,7 @@ def crawl_worker(crawl_id, start_url, max_pages, max_depth, respect_robots, dela
             page["status_text"] = str(e)[:200]
             page["response_time_ms"] = int((time.time() - start) * 1000)
 
+        page["indexable"], page["indexability_reason"] = compute_indexability(page, user_agent)
         state["pages"].append(page)
         state["queued"] = len(queue)
         if len(state["pages"]) % CHECKPOINT_EVERY == 0:
@@ -790,6 +993,12 @@ def crawl_worker(crawl_id, start_url, max_pages, max_depth, respect_robots, dela
 
     crawled_urls = {p["url"] for p in state["pages"]}
     state["sitemap_orphans"] = sorted(sitemap_urls - crawled_urls)[:500]
+
+    if state["external_links"] and not state["stop"]:
+        state["phase"] = "external"
+        save_crawl_to_db(crawl_id, state)
+        check_external_links(state, user_agent)
+    state["phase"] = None
 
     state["status"] = "done"
     state["queued"] = 0
@@ -825,6 +1034,11 @@ def launch_crawl(url, max_pages, max_depth, respect_robots, delay, label=None, s
             "incoming_links": defaultdict(set),
             "image_cache": {},
             "image_issues": [],
+            "external_links": defaultdict(set),
+            "external_link_issues": [],
+            "external_total": 0,
+            "external_checked": 0,
+            "phase": None,
             "sitemap_found": False,
             "sitemap_total": 0,
             "sitemap_orphans": [],
@@ -921,8 +1135,21 @@ def build_client_report(crawl):
         if is_broken_status(p.get("status")):
             high.append({"issue": "Broken page", "url": url, "detail": str(p.get("status"))})
             continue
+        if p.get("redirect_loop"):
+            high.append({"issue": "Redirect loop", "url": url, "detail": " -> ".join(h["url"] for h in p["redirect_chain"])})
+        elif p.get("redirect_hops", 0) > 1:
+            medium.append({"issue": "Redirect chain", "url": url, "detail": f"{p['redirect_hops']} hops to {p.get('final_url')}"})
+        elif p.get("redirect_url"):
+            low.append({"issue": f"Internal redirect ({p.get('status')})", "url": url, "detail": f"to {p['redirect_url']}"})
+        if p.get("redirect_url") and is_broken_status(p.get("final_status")) and not p.get("redirect_loop"):
+            high.append({"issue": "Redirect to broken page", "url": url, "detail": f"{p.get('final_url')} ({p.get('final_status')})"})
+
         if not p.get("is_html"):
             continue
+
+        reason = p.get("indexability_reason") or ""
+        if reason.startswith("noindex"):
+            low.append({"issue": "Noindex page (confirm intentional)", "url": url, "detail": reason})
 
         if not p.get("title"):
             high.append({"issue": "Missing title", "url": url, "detail": ""})
@@ -969,6 +1196,13 @@ def build_client_report(crawl):
 
     for orphan_url in crawl.get("sitemap_orphans", []):
         medium.append({"issue": "Orphan page (in sitemap, not linked)", "url": orphan_url, "detail": ""})
+
+    for ext in crawl.get("external_link_issues", []):
+        if ext["issue"] == "Broken external link":
+            medium.append({
+                "issue": "Broken external link", "url": ext["found_on"][0] if ext["found_on"] else "",
+                "detail": f"{ext['link_url']} ({ext['status']}), on {ext['found_on_count']} page(s)",
+            })
 
     blocked_bots = [b["bot"] for b in crawl.get("ai_crawler_access", []) if b["status"] == "blocked"]
     if blocked_bots:
@@ -1044,6 +1278,19 @@ MIN_FREQUENCY_HOURS = 1
 MAX_FREQUENCY_HOURS = 24 * 30  # 30 days
 
 
+def schedule_crawl_kwargs(row):
+    """user_agent / exclude_patterns stored on a schedule row (NULL for
+    schedules created before those columns existed)."""
+    keys = row.keys()
+    ua = row["user_agent"] if "user_agent" in keys else None
+    raw = row["exclude_patterns"] if "exclude_patterns" in keys else None
+    try:
+        patterns = json.loads(raw) if raw else []
+    except (json.JSONDecodeError, TypeError):
+        patterns = []
+    return {"user_agent": ua or DEFAULT_USER_AGENT, "exclude_patterns": patterns}
+
+
 def run_due_schedules():
     now = time.time()
     with DB_LOCK:
@@ -1058,6 +1305,7 @@ def run_due_schedules():
                 row["url"], row["max_pages"], row["max_depth"],
                 bool(row["respect_robots"]), row["delay"],
                 label=row["label"], schedule_id=row["id"],
+                **schedule_crawl_kwargs(row),
             )
         except Exception:
             continue
@@ -1110,6 +1358,10 @@ def crawl_status(crawl_id):
         "user_agent": state.get("user_agent", DEFAULT_USER_AGENT),
         "exclude_patterns": state.get("exclude_patterns", []),
         "excluded_count": state.get("excluded_count", 0),
+        "external_link_issues": state.get("external_link_issues", []),
+        "external_total": state.get("external_total", 0),
+        "external_checked": state.get("external_checked", 0),
+        "phase": state.get("phase"),
     })
 
 
@@ -1168,6 +1420,10 @@ def create_schedule():
     frequency_hours = max(
         MIN_FREQUENCY_HOURS, min(float(body.get("frequency_hours", 24)), MAX_FREQUENCY_HOURS)
     )
+    user_agent = resolve_user_agent(body)
+    exclude_patterns = [
+        line.strip() for line in (body.get("exclude_patterns") or "").splitlines() if line.strip()
+    ][:50]
 
     schedule_id = uuid.uuid4().hex[:12]
     now = time.time()
@@ -1176,10 +1432,12 @@ def create_schedule():
         conn.execute("""
             INSERT INTO schedules (id, url, label, max_pages, max_depth, delay,
                                     respect_robots, frequency_hours, next_run_at,
-                                    last_crawl_id, enabled, created_at)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+                                    last_crawl_id, enabled, created_at,
+                                    user_agent, exclude_patterns)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         """, (schedule_id, url, label, max_pages, max_depth, delay,
-              int(respect_robots), frequency_hours, now, None, 1, now))
+              int(respect_robots), frequency_hours, now, None, 1, now,
+              user_agent, json.dumps(exclude_patterns)))
         conn.commit()
         conn.close()
 
@@ -1212,6 +1470,7 @@ def run_schedule_now(schedule_id):
         row["url"], row["max_pages"], row["max_depth"],
         bool(row["respect_robots"]), row["delay"],
         label=row["label"], schedule_id=schedule_id,
+        **schedule_crawl_kwargs(row),
     )
     with DB_LOCK:
         conn = get_db()
@@ -1303,7 +1562,9 @@ def export_crawl(crawl_id):
         return jsonify({"error": "Unknown crawl_id"}), 404
 
     fieldnames = [
-        "url", "status", "status_text", "redirect_url", "response_time_ms",
+        "url", "status", "status_text", "indexable", "indexability_reason",
+        "redirect_url", "redirect_hops", "redirect_chain", "final_url", "final_status",
+        "redirect_loop", "x_robots_tag", "response_time_ms",
         "content_type", "size_bytes", "depth", "referrer", "title", "title_length",
         "meta_description", "meta_description_length", "h1", "h1_count",
         "canonical", "canonical_count", "robots_meta", "word_count", "json_ld_types", "json_ld_count",
@@ -1317,6 +1578,9 @@ def export_crawl(crawl_id):
     for page in state["pages"]:
         row = dict(page)
         row["json_ld_types"] = ", ".join(page.get("json_ld_types") or [])
+        row["redirect_chain"] = " -> ".join(
+            f"{h['url']} ({h['status']})" for h in (page.get("redirect_chain") or [])
+        )
         row["hreflang"] = ", ".join(
             f"{h['hreflang']}:{h['href']}" for h in (page.get("hreflang") or [])
         )

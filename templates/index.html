@@ -224,6 +224,7 @@
           <tr>
             <th data-sort="depth">Depth</th>
             <th data-sort="status">Status</th>
+            <th data-sort="indexability_reason">Indexability</th>
             <th data-sort="url">URL</th>
             <th data-sort="title">Title</th>
             <th data-sort="title_length">Len</th>
@@ -347,8 +348,23 @@
           <input type="checkbox" id="schedRespectRobots" checked>
           <label for="schedRespectRobots">Respect robots.txt</label>
         </div>
+        <div class="field">
+          <label for="schedUserAgentPreset">Crawl as</label>
+          <select id="schedUserAgentPreset" style="background: var(--bg); border: 1px solid var(--line); color: var(--text); padding: 9px 10px; border-radius: 6px; font-family: var(--mono); font-size: 13px;"></select>
+        </div>
+        <div class="field" id="schedCustomUserAgentField" style="display:none; flex:2;">
+          <label for="schedCustomUserAgent">Custom user-agent string</label>
+          <input type="text" id="schedCustomUserAgent" placeholder="Mozilla/5.0 ...">
+        </div>
         <button id="createScheduleBtn">Create schedule</button>
       </div>
+      <details style="margin-top: 14px;">
+        <summary style="cursor:pointer; font-size:12px; color:var(--text-dim); text-transform:uppercase; letter-spacing:0.06em;">Exclude paths (optional)</summary>
+        <div style="margin-top:10px;">
+          <textarea id="schedExcludePatterns" rows="3" placeholder="/admin/*&#10;*?sort=*&#10;/product/\d+" style="width:100%; background:var(--bg); border:1px solid var(--line); color:var(--text); padding:9px 10px; border-radius:6px; font-family:var(--mono); font-size:13px; resize:vertical; box-sizing:border-box;"></textarea>
+          <div style="font-size:11.5px; color:var(--text-dim); margin-top:6px;">Same format as a manual crawl. Every scheduled run uses these, so runs stay comparable.</div>
+        </div>
+      </details>
     </div>
     <div class="table-wrap">
       <table>
@@ -377,6 +393,7 @@ let crawlId = null;
 let polling = null;
 let pages = [];
 let imageIssues = [];
+let externalLinkIssues = [];
 let sitemapOrphans = [];
 let sitemapFound = false;
 let aiCrawlerAccess = [];
@@ -515,6 +532,7 @@ async function loadCrawlIntoView(id, data) {
   crawlId = id;
   pages = data.pages || [];
   imageIssues = data.image_issues || [];
+  externalLinkIssues = data.external_link_issues || [];
   sitemapOrphans = data.sitemap_orphans || [];
   sitemapFound = data.sitemap_found;
   aiCrawlerAccess = data.ai_crawler_access || [];
@@ -565,13 +583,16 @@ function poll() {
     const data = await res.json();
     pages = data.pages || [];
     imageIssues = data.image_issues || [];
+    externalLinkIssues = data.external_link_issues || [];
     sitemapOrphans = data.sitemap_orphans || [];
     sitemapFound = data.sitemap_found;
     aiCrawlerAccess = data.ai_crawler_access || [];
     llmsTxt = data.llms_txt || { found: false, size_bytes: 0, title: null, line_count: 0 };
     lastMaxDepth = data.max_depth;
     $('statQueued').textContent = data.queued;
-    if (pages.length) {
+    if (data.phase === 'external') {
+      $('ticker').textContent = `Checking external links… ${data.external_checked || 0} of ${Math.min(data.external_total || 0, 500)}`;
+    } else if (pages.length) {
       const last = pages[pages.length - 1];
       $('ticker').textContent = `[${last.status}] ${last.url}`;
     }
@@ -586,6 +607,12 @@ function poll() {
             $('reportBtn').disabled = false;
     }
   }, 900);
+}
+
+function indexabilityCell(p) {
+  if (p.indexable === true) return '<span class="badge ok">Indexable</span>';
+  if (p.indexable === false) return `<span class="badge ${p.indexability_reason === 'Canonicalized' || p.indexability_reason === 'Redirected' ? 'redirect' : 'blocked'}">${escapeHtml(p.indexability_reason)}</span>`;
+  return '—';
 }
 
 function jsonLdCell(p) {
@@ -685,7 +712,19 @@ function getIssues() {
   pages.forEach(p => {
     if (p.status === 'error') issues.push({ issue: 'Request failed', url: p.url, detail: p.status_text });
     else if (typeof p.status === 'number' && p.status >= 400) issues.push({ issue: `Broken (${p.status})`, url: p.url, detail: p.status_text });
-    else if (typeof p.status === 'number' && p.status >= 300) issues.push({ issue: `Redirect (${p.status})`, url: p.url, detail: p.redirect_url || '' });
+    else if (typeof p.status === 'number' && p.status >= 300) issues.push({ issue: `Redirect (${p.status})`, url: p.url, detail: p.redirect_url ? `to ${p.redirect_url}` : '' });
+
+    if (p.redirect_loop) {
+      issues.push({ issue: 'Redirect loop', url: p.url, detail: (p.redirect_chain || []).map(h => urlPath(h.url)).join(' → ') });
+    } else if (p.redirect_hops > 1) {
+      issues.push({ issue: 'Redirect chain', url: p.url, detail: `${p.redirect_hops} hops: ` + (p.redirect_chain || []).map(h => `${urlPath(h.url)} (${h.status})`).join(' → ') });
+    }
+    if (p.redirect_url && !p.redirect_loop && (p.final_status === 'error' || (typeof p.final_status === 'number' && p.final_status >= 400))) {
+      issues.push({ issue: 'Redirect to broken page', url: p.url, detail: `${p.final_url} (${p.final_status})` });
+    }
+    if (p.is_html && p.indexability_reason && p.indexability_reason.startsWith('noindex')) {
+      issues.push({ issue: 'Noindex page', url: p.url, detail: p.indexability_reason });
+    }
 
     if (p.is_html) {
       if (!p.title) issues.push({ issue: 'Missing title', url: p.url, detail: '' });
@@ -779,6 +818,11 @@ function getIssues() {
     issues.push({ issue: 'Near-duplicate content', url: pair.url, detail: `similar to ${pair.matches}` });
   });
 
+  externalLinkIssues.forEach(e => {
+    const more = e.found_on_count > 1 ? `, also on ${e.found_on_count - 1} other page(s)` : '';
+    issues.push({ issue: e.issue, url: e.found_on[0] || '', detail: `→ ${e.link_url} (${e.status})${more}` });
+  });
+
   if (sitemapFound) {
     sitemapOrphans.forEach(url => {
       issues.push({ issue: 'Orphan page (sitemap only)', url, detail: 'Listed in sitemap.xml but no internal link leads here' });
@@ -826,6 +870,7 @@ function renderPages() {
     <tr>
       <td>${p.depth}</td>
       <td><span class="badge ${statusClass(p.status)}">${escapeHtml(p.status)}</span></td>
+      <td>${indexabilityCell(p)}</td>
       <td class="url-cell" title="${escapeHtml(p.url)}">${escapeHtml(p.url)}</td>
       <td class="url-cell" title="${escapeHtml(p.title)}">${escapeHtml(p.title) || '—'}</td>
       <td>${p.title_length || '—'}</td>
@@ -1144,6 +1189,9 @@ $('createScheduleBtn').addEventListener('click', async () => {
       max_depth: parseInt($('schedMaxDepth').value || '3', 10),
       delay: parseFloat($('schedDelay').value || '0.15'),
       respect_robots: $('schedRespectRobots').checked,
+      user_agent_preset: $('schedUserAgentPreset').value,
+      custom_user_agent: $('schedCustomUserAgent').value.trim(),
+      exclude_patterns: $('schedExcludePatterns').value,
     }),
   });
   $('schedUrl').value = '';
@@ -1216,11 +1264,16 @@ async function showChangelogView(scheduleId, label) {
 async function loadUserAgentPresets() {
   const res = await fetch('/api/user-agents');
   const data = await res.json();
-  const select = $('userAgentPreset');
-  select.innerHTML = Object.entries(data.presets).map(([key, label]) =>
+  const options = Object.entries(data.presets).map(([key, label]) =>
     `<option value="${key}" ${key === data.default ? 'selected' : ''}>${escapeHtml(label)}</option>`
   ).join('');
+  $('userAgentPreset').innerHTML = options;
+  $('schedUserAgentPreset').innerHTML = options;
 }
+
+$('schedUserAgentPreset').addEventListener('change', () => {
+  $('schedCustomUserAgentField').style.display = $('schedUserAgentPreset').value === 'custom' ? '' : 'none';
+});
 
 $('userAgentPreset').addEventListener('change', () => {
   $('customUserAgentField').style.display = $('userAgentPreset').value === 'custom' ? '' : 'none';

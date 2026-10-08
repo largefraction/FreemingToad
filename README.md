@@ -9,6 +9,9 @@ fetch arbitrary external sites due to CORS), frontend shows live results.
 ## What it checks
 
 - **Status codes** — broken links (4xx/5xx), redirects (3xx), request failures
+- **Indexability** for every URL, with the reason: noindex (meta robots or X-Robots-Tag header), canonicalized, redirected, client/server error, or blocked by robots.txt
+- **Redirects** recorded as their own rows (301, 302, etc.), with redirect chains, redirect loops, and redirects that end on a broken page
+- **External links**: each unique external URL is checked once per crawl (up to 500). Dead links are flagged; 401/403/429/999 responses are reported separately as "blocked crawler", since those usually mean bot protection rather than a dead link
 - **Titles** — missing, too long/short, duplicates
 - **Meta descriptions** — missing, too long, duplicates
 - **Headings** — missing H1, multiple H1s
@@ -55,6 +58,8 @@ is saved to History just like a manual crawl, and a **Changelog** view shows
 what changed between every consecutive run — new pages, removed pages,
 newly broken/fixed links, and more, using the same comparison engine as
 manual crawl diffing.
+
+Each schedule keeps its own user-agent and exclude paths, so every run crawls the site the same way.
 
 Scheduled crawls only run while `python app.py` is left running — closing
 the command prompt stops the schedule from firing (though nothing is lost;
