@@ -177,11 +177,33 @@
       <button id="reportBtn" class="ghost-btn" disabled>Client Report</button>
     </div>
     <details style="margin-top: 14px;">
-      <summary style="cursor:pointer; font-size:12px; color:var(--text-dim); text-transform:uppercase; letter-spacing:0.06em;">Exclude paths (optional)</summary>
-      <div style="margin-top:10px;">
-        <textarea id="excludePatterns" rows="3" placeholder="/admin/*&#10;*?sort=*&#10;/product/\d+" style="width:100%; background:var(--bg); border:1px solid var(--line); color:var(--text); padding:9px 10px; border-radius:6px; font-family:var(--mono); font-size:13px; resize:vertical; box-sizing:border-box;"></textarea>
-        <div style="font-size:11.5px; color:var(--text-dim); margin-top:6px;">One pattern per line. Use <code>*</code> as a wildcard (e.g. <code>/admin/*</code>, <code>*?sort=*</code>), or write full regex — auto-detected either way (e.g. <code>/product/\d+</code>).</div>
+      <summary style="cursor:pointer; font-size:12px; color:var(--text-dim); text-transform:uppercase; letter-spacing:0.06em;">URL rules (optional)</summary>
+      <div style="margin-top:12px; display:grid; grid-template-columns:repeat(auto-fit, minmax(260px, 1fr)); gap:14px;">
+        <div>
+          <label for="excludePatterns" style="display:block; font-size:11px; color:var(--text-dim); text-transform:uppercase; letter-spacing:0.06em; margin-bottom:6px;">Exclude</label>
+          <textarea id="excludePatterns" rows="3" placeholder="/admin/*&#10;*?sort=*&#10;/product/\d+" style="width:100%; background:var(--bg); border:1px solid var(--line); color:var(--text); padding:9px 10px; border-radius:6px; font-family:var(--mono); font-size:13px; resize:vertical; box-sizing:border-box;"></textarea>
+        </div>
+        <div>
+          <label for="includePatterns" style="display:block; font-size:11px; color:var(--text-dim); text-transform:uppercase; letter-spacing:0.06em; margin-bottom:6px;">Include only</label>
+          <textarea id="includePatterns" rows="3" placeholder="/blog/*&#10;/services/*" style="width:100%; background:var(--bg); border:1px solid var(--line); color:var(--text); padding:9px 10px; border-radius:6px; font-family:var(--mono); font-size:13px; resize:vertical; box-sizing:border-box;"></textarea>
+        </div>
       </div>
+      <div style="font-size:11.5px; color:var(--text-dim); margin-top:6px;">One pattern per line. Use <code>*</code> as a wildcard (e.g. <code>/admin/*</code>), or write full regex, auto-detected either way (e.g. <code>/product/\d+</code>). With include patterns set, only matching URLs are crawled (the start URL always is).</div>
+      <div style="margin-top:12px; display:flex; flex-wrap:wrap; gap:14px; align-items:flex-end;">
+        <div style="flex:1; min-width:240px;">
+          <label for="stripParams" style="display:block; font-size:11px; color:var(--text-dim); text-transform:uppercase; letter-spacing:0.06em; margin-bottom:6px;">Remove query parameters</label>
+          <input type="text" id="stripParams" placeholder="utm_*, sort, sessionid" style="width:100%; background:var(--bg); border:1px solid var(--line); color:var(--text); padding:9px 10px; border-radius:6px; font-family:var(--mono); font-size:13px; resize:vertical; box-sizing:border-box;">
+        </div>
+        <div class="field checkbox">
+          <input type="checkbox" id="stripAllQuery">
+          <label for="stripAllQuery">Ignore all query strings</label>
+        </div>
+        <div class="field checkbox">
+          <input type="checkbox" id="crawlSubdomains">
+          <label for="crawlSubdomains">Crawl subdomains as internal</label>
+        </div>
+      </div>
+      <div style="font-size:11.5px; color:var(--text-dim); margin-top:6px;">Removed parameters are stripped before a URL is queued, so <code>/shoes?utm_source=x</code> and <code>/shoes</code> count as one page.</div>
     </details>
   </div>
 
@@ -236,6 +258,7 @@
             <th data-sort="internal_links_count">Internal</th>
             <th data-sort="external_links_count">External</th>
             <th data-sort="incoming_links_count">In-links</th>
+            <th data-sort="link_score" title="Internal PageRank, 0 to 100 (log scale)">Link score</th>
             <th data-sort="size_bytes">Size (KB)</th>
             <th data-sort="response_time_ms">Time (ms)</th>
           </tr>
@@ -359,12 +382,34 @@
         <button id="createScheduleBtn">Create schedule</button>
       </div>
       <details style="margin-top: 14px;">
-        <summary style="cursor:pointer; font-size:12px; color:var(--text-dim); text-transform:uppercase; letter-spacing:0.06em;">Exclude paths (optional)</summary>
-        <div style="margin-top:10px;">
+      <summary style="cursor:pointer; font-size:12px; color:var(--text-dim); text-transform:uppercase; letter-spacing:0.06em;">URL rules (optional)</summary>
+      <div style="margin-top:12px; display:grid; grid-template-columns:repeat(auto-fit, minmax(260px, 1fr)); gap:14px;">
+        <div>
+          <label for="schedExcludePatterns" style="display:block; font-size:11px; color:var(--text-dim); text-transform:uppercase; letter-spacing:0.06em; margin-bottom:6px;">Exclude</label>
           <textarea id="schedExcludePatterns" rows="3" placeholder="/admin/*&#10;*?sort=*&#10;/product/\d+" style="width:100%; background:var(--bg); border:1px solid var(--line); color:var(--text); padding:9px 10px; border-radius:6px; font-family:var(--mono); font-size:13px; resize:vertical; box-sizing:border-box;"></textarea>
-          <div style="font-size:11.5px; color:var(--text-dim); margin-top:6px;">Same format as a manual crawl. Every scheduled run uses these, so runs stay comparable.</div>
         </div>
-      </details>
+        <div>
+          <label for="schedIncludePatterns" style="display:block; font-size:11px; color:var(--text-dim); text-transform:uppercase; letter-spacing:0.06em; margin-bottom:6px;">Include only</label>
+          <textarea id="schedIncludePatterns" rows="3" placeholder="/blog/*&#10;/services/*" style="width:100%; background:var(--bg); border:1px solid var(--line); color:var(--text); padding:9px 10px; border-radius:6px; font-family:var(--mono); font-size:13px; resize:vertical; box-sizing:border-box;"></textarea>
+        </div>
+      </div>
+      <div style="font-size:11.5px; color:var(--text-dim); margin-top:6px;">One pattern per line. Use <code>*</code> as a wildcard (e.g. <code>/admin/*</code>), or write full regex, auto-detected either way (e.g. <code>/product/\d+</code>). With include patterns set, only matching URLs are crawled (the start URL always is).</div>
+      <div style="margin-top:12px; display:flex; flex-wrap:wrap; gap:14px; align-items:flex-end;">
+        <div style="flex:1; min-width:240px;">
+          <label for="schedStripParams" style="display:block; font-size:11px; color:var(--text-dim); text-transform:uppercase; letter-spacing:0.06em; margin-bottom:6px;">Remove query parameters</label>
+          <input type="text" id="schedStripParams" placeholder="utm_*, sort, sessionid" style="width:100%; background:var(--bg); border:1px solid var(--line); color:var(--text); padding:9px 10px; border-radius:6px; font-family:var(--mono); font-size:13px; resize:vertical; box-sizing:border-box;">
+        </div>
+        <div class="field checkbox">
+          <input type="checkbox" id="schedStripAllQuery">
+          <label for="schedStripAllQuery">Ignore all query strings</label>
+        </div>
+        <div class="field checkbox">
+          <input type="checkbox" id="schedCrawlSubdomains">
+          <label for="schedCrawlSubdomains">Crawl subdomains as internal</label>
+        </div>
+      </div>
+      <div style="font-size:11.5px; color:var(--text-dim); margin-top:6px;">Removed parameters are stripped before a URL is queued, so <code>/shoes?utm_source=x</code> and <code>/shoes</code> count as one page. Every scheduled run uses these rules, so runs stay comparable.</div>
+    </details>
     </div>
     <div class="table-wrap">
       <table>
@@ -394,6 +439,7 @@ let polling = null;
 let pages = [];
 let imageIssues = [];
 let externalLinkIssues = [];
+let sitemapNonindexable = [];
 let sitemapOrphans = [];
 let sitemapFound = false;
 let aiCrawlerAccess = [];
@@ -437,7 +483,28 @@ function uaNote(userAgent) {
 }
 
 function excludedNote(count) {
-  return count ? ` ${count} link${count === 1 ? '' : 's'} skipped by exclusion rules.` : '';
+  return count ? ` ${count} link${count === 1 ? '' : 's'} skipped by URL rules.` : '';
+}
+
+function rulesId(prefix, name) {
+  return prefix ? prefix + name[0].toUpperCase() + name.slice(1) : name;
+}
+
+function readUrlRules(prefix) {
+  return {
+    include_patterns: $(rulesId(prefix, 'includePatterns')).value,
+    strip_params: $(rulesId(prefix, 'stripParams')).value,
+    strip_all_query: $(rulesId(prefix, 'stripAllQuery')).checked,
+    crawl_subdomains: $(rulesId(prefix, 'crawlSubdomains')).checked,
+  };
+}
+
+function fillUrlRules(prefix, rules) {
+  rules = rules || {};
+  $(rulesId(prefix, 'includePatterns')).value = (rules.include_patterns || []).join('\n');
+  $(rulesId(prefix, 'stripParams')).value = (rules.strip_params || []).join(', ');
+  $(rulesId(prefix, 'stripAllQuery')).checked = !!rules.strip_all_query;
+  $(rulesId(prefix, 'crawlSubdomains')).checked = !!rules.crawl_subdomains;
 }
 
 $('startBtn').addEventListener('click', startCrawl);
@@ -502,6 +569,7 @@ async function startCrawl() {
     user_agent_preset: $('userAgentPreset').value,
     custom_user_agent: $('customUserAgent').value.trim(),
     exclude_patterns: $('excludePatterns').value,
+    ...readUrlRules(''),
   };
 
   const res = await fetch('/api/crawl', {
@@ -533,6 +601,7 @@ async function loadCrawlIntoView(id, data) {
   pages = data.pages || [];
   imageIssues = data.image_issues || [];
   externalLinkIssues = data.external_link_issues || [];
+  sitemapNonindexable = data.sitemap_nonindexable || [];
   sitemapOrphans = data.sitemap_orphans || [];
   sitemapFound = data.sitemap_found;
   aiCrawlerAccess = data.ai_crawler_access || [];
@@ -541,6 +610,7 @@ async function loadCrawlIntoView(id, data) {
   $('url').value = data.start_url || '';
   $('label').value = data.label || '';
   $('excludePatterns').value = (data.exclude_patterns || []).join('\n');
+  fillUrlRules('', data.url_rules);
 
   if (data.status === 'running') {
     $('startBtn').disabled = true;
@@ -584,13 +654,16 @@ function poll() {
     pages = data.pages || [];
     imageIssues = data.image_issues || [];
     externalLinkIssues = data.external_link_issues || [];
+    sitemapNonindexable = data.sitemap_nonindexable || [];
     sitemapOrphans = data.sitemap_orphans || [];
     sitemapFound = data.sitemap_found;
     aiCrawlerAccess = data.ai_crawler_access || [];
     llmsTxt = data.llms_txt || { found: false, size_bytes: 0, title: null, line_count: 0 };
     lastMaxDepth = data.max_depth;
     $('statQueued').textContent = data.queued;
-    if (data.phase === 'external') {
+    if (data.phase === 'sitemap') {
+      $('ticker').textContent = `Checking sitemap URLs the crawl didn't reach… ${data.sitemap_checked || 0} of ${data.sitemap_to_check || 0}`;
+    } else if (data.phase === 'external') {
       $('ticker').textContent = `Checking external links… ${data.external_checked || 0} of ${Math.min(data.external_total || 0, 500)}`;
     } else if (pages.length) {
       const last = pages[pages.length - 1];
@@ -818,6 +891,11 @@ function getIssues() {
     issues.push({ issue: 'Near-duplicate content', url: pair.url, detail: `similar to ${pair.matches}` });
   });
 
+  sitemapNonindexable.forEach(item => {
+    const where = item.linked ? '' : ' (not linked internally)';
+    issues.push({ issue: 'Non-indexable URL in sitemap', url: item.url, detail: `${item.reason}${where}` });
+  });
+
   externalLinkIssues.forEach(e => {
     const more = e.found_on_count > 1 ? `, also on ${e.found_on_count - 1} other page(s)` : '';
     issues.push({ issue: e.issue, url: e.found_on[0] || '', detail: `→ ${e.link_url} (${e.status})${more}` });
@@ -882,6 +960,7 @@ function renderPages() {
       <td>${p.is_html ? p.internal_links_count : '—'}</td>
       <td>${p.is_html ? p.external_links_count : '—'}</td>
       <td>${p.is_html ? (p.depth > 0 ? (p.incoming_links_count || '<span class="badge blocked">0</span>') : '—') : '—'}</td>
+      <td>${p.link_score === null || p.link_score === undefined ? '—' : p.link_score}</td>
       <td>${p.size_bytes ? (p.size_bytes / 1024).toFixed(1) : '—'}</td>
       <td>${p.response_time_ms}</td>
     </tr>
@@ -1192,6 +1271,7 @@ $('createScheduleBtn').addEventListener('click', async () => {
       user_agent_preset: $('schedUserAgentPreset').value,
       custom_user_agent: $('schedCustomUserAgent').value.trim(),
       exclude_patterns: $('schedExcludePatterns').value,
+      ...readUrlRules('sched'),
     }),
   });
   $('schedUrl').value = '';

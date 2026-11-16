@@ -12,6 +12,8 @@ fetch arbitrary external sites due to CORS), frontend shows live results.
 - **Indexability** for every URL, with the reason: noindex (meta robots or X-Robots-Tag header), canonicalized, redirected, client/server error, or blocked by robots.txt
 - **Redirects** recorded as their own rows (301, 302, etc.), with redirect chains, redirect loops, and redirects that end on a broken page
 - **External links**: each unique external URL is checked once per crawl (up to 500). Dead links are flagged; 401/403/429/999 responses are reported separately as "blocked crawler", since those usually mean bot protection rather than a dead link
+- **Non-indexable URLs in the sitemap**: sitemap entries that redirect, error, are noindex, canonicalize elsewhere, or are blocked. Sitemap URLs the crawl never reached are fetched once afterward (up to 200) so they get judged too
+- **Link score**: an internal PageRank for every crawled URL, 0 to 100 on a log scale, so you can see which pages the site's own linking favors and which it starves
 - **Titles** — missing, too long/short, duplicates
 - **Meta descriptions** — missing, too long, duplicates
 - **Headings** — missing H1, multiple H1s
@@ -28,6 +30,17 @@ fetch arbitrary external sites due to CORS), frontend shows live results.
 - **robots.txt** — respected by default (toggle off if you need to ignore it)
 
 Results update live as pages are crawled, and you can export everything to CSV.
+
+## URL rules
+
+Open **URL rules** under the crawl form to control what gets crawled:
+- **Exclude**: skip URLs matching any pattern
+- **Include only**: crawl only URLs matching at least one pattern (the start URL is always crawled)
+- **Remove query parameters**: strip named parameters before a URL is queued, with `*` wildcards (e.g. `utm_*, sort, sessionid`), so tracking and sort variants count as one page
+- **Ignore all query strings**: strip every query string
+- **Crawl subdomains as internal**: treat `blog.example.com` and `shop.example.com` as part of `example.com`
+
+Patterns take a `*` wildcard or full regex, auto-detected. Schedules have the same rules, and every scheduled run uses them.
 
 ## History
 

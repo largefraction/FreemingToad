@@ -10,9 +10,11 @@ import threading
 import time
 import uuid
 import xml.etree.ElementTree as ET
+from fnmatch import fnmatchcase
+from math import log
 from collections import Counter, defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
-from urllib.parse import urljoin, urlparse
+from urllib.parse import unquote, urljoin, urlparse
 from urllib.robotparser import RobotFileParser
 
 import requests
@@ -93,6 +95,24 @@ MAX_EXTERNAL_SOURCES = 5  # referring pages kept per external URL, for the issue
 # Statuses that usually mean "this site blocks bots", not "this link is dead".
 BOT_BLOCK_STATUSES = {401, 403, 429, 999}
 
+# Sitemap URLs that the link crawl never reached are fetched once after the
+# crawl so their indexability can be judged too (capped for politeness).
+MAX_SITEMAP_ORPHAN_CHECKS = 200
+
+# Internal link score: PageRank over the crawl's own internal link graph.
+LINK_SCORE_DAMPING = 0.85
+LINK_SCORE_ITERATIONS = 40
+
+# Public suffixes made of two labels, so "shop.example.co.uk" groups with
+# "example.co.uk" rather than with every ".co.uk" site. Not exhaustive.
+TWO_LABEL_SUFFIXES = {
+    "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk", "ltd.uk", "plc.uk",
+    "com.au", "net.au", "org.au", "edu.au", "gov.au",
+    "co.nz", "org.nz", "net.nz", "co.jp", "ne.jp", "or.jp",
+    "com.br", "com.mx", "com.ar", "co.in", "co.za", "com.sg", "com.hk",
+    "co.kr", "com.tr", "com.cn", "com.tw",
+}
+
 SIMHASH_BITS = 48  # kept under 53 bits so it's safe as a plain JS number
 
 # --- Persistence -------------------------------------------------------
@@ -156,7 +176,7 @@ def init_db():
         """)
         # Migration-safe: schedules created before these columns existed fall
         # back to the default user-agent and no exclusions.
-        for col in ("user_agent TEXT", "exclude_patterns TEXT"):
+        for col in ("user_agent TEXT", "exclude_patterns TEXT", "url_rules TEXT"):
             try:
                 conn.execute(f"ALTER TABLE schedules ADD COLUMN {col}")
             except sqlite3.OperationalError:
@@ -186,6 +206,9 @@ def save_crawl_to_db(crawl_id, state):
         "external_link_issues": state.get("external_link_issues", []),
         "external_total": state.get("external_total", 0),
         "external_checked": state.get("external_checked", 0),
+        "url_rules": state.get("url_rules", empty_url_rules()),
+        "sitemap_nonindexable": state.get("sitemap_nonindexable", []),
+        "sitemap_checked": state.get("sitemap_checked", 0),
     })
     with DB_LOCK:
         conn = get_db()
@@ -258,6 +281,9 @@ def load_crawl_from_db(crawl_id):
         "external_link_issues": data.get("external_link_issues", []),
         "external_total": data.get("external_total", 0),
         "external_checked": data.get("external_checked", 0),
+        "url_rules": data.get("url_rules", empty_url_rules()),
+        "sitemap_nonindexable": data.get("sitemap_nonindexable", []),
+        "sitemap_checked": data.get("sitemap_checked", 0),
         "phase": None,
         "schedule_id": row["schedule_id"],
     }
@@ -311,6 +337,80 @@ def compile_exclude_patterns(raw_patterns):
 
 def is_excluded(url, compiled_patterns):
     return any(p.search(url) for p in compiled_patterns)
+
+
+def empty_url_rules():
+    return {"include_patterns": [], "strip_params": [], "strip_all_query": False, "crawl_subdomains": False}
+
+
+def parse_url_rules(body):
+    """Read the URL-rule fields from a crawl or schedule request body."""
+    include = [l.strip() for l in (body.get("include_patterns") or "").splitlines() if l.strip()][:50]
+    params = [p.strip() for p in re.split(r"[,\n]", body.get("strip_params") or "") if p.strip()][:50]
+    return {
+        "include_patterns": include,
+        "strip_params": params,
+        "strip_all_query": bool(body.get("strip_all_query", False)),
+        "crawl_subdomains": bool(body.get("crawl_subdomains", False)),
+    }
+
+
+def registrable_domain(netloc):
+    """example.com for blog.example.com; example.co.uk for shop.example.co.uk.
+    IP addresses and single-label hosts are returned unchanged."""
+    host = netloc.lower().rsplit("@", 1)[-1].split(":")[0]
+    if re.fullmatch(r"[0-9.]+", host) or "." not in host:
+        return host
+    parts = host.split(".")
+    if len(parts) >= 3 and ".".join(parts[-2:]) in TWO_LABEL_SUFFIXES:
+        return ".".join(parts[-3:])
+    return ".".join(parts[-2:])
+
+
+class UrlRules:
+    """Decides which discovered URLs count as internal, cleans them (query
+    parameter stripping), and decides whether they're in scope to crawl."""
+
+    def __init__(self, root_netloc, rules=None, exclude_patterns=None):
+        rules = {**empty_url_rules(), **(rules or {})}
+        self.root_netloc = root_netloc
+        self.crawl_subdomains = rules["crawl_subdomains"]
+        self.root_domain = registrable_domain(root_netloc)
+        self.strip_all_query = rules["strip_all_query"]
+        self.strip_params = [p.lower() for p in rules["strip_params"]]
+        self.includes = compile_exclude_patterns(rules["include_patterns"])
+        self.excludes = compile_exclude_patterns(exclude_patterns or [])
+
+    def is_internal(self, netloc):
+        if self.crawl_subdomains:
+            return registrable_domain(netloc) == self.root_domain
+        return same_site(netloc, self.root_netloc)
+
+    def clean(self, url):
+        url = normalize_url(url)
+        parsed = urlparse(url)
+        if not parsed.query:
+            return url
+        if self.strip_all_query:
+            return parsed._replace(query="").geturl()
+        if not self.strip_params:
+            return url
+        # Filter the raw "name=value" pairs so the kept ones stay byte-for-byte
+        # identical (re-encoding could turn the same page into a "new" URL).
+        kept = []
+        for pair in parsed.query.split("&"):
+            name = unquote(pair.split("=", 1)[0]).lower()
+            if not any(fnmatchcase(name, pat) for pat in self.strip_params):
+                kept.append(pair)
+        return parsed._replace(query="&".join(kept)).geturl()
+
+    def in_scope(self, url):
+        """False if an exclude pattern matches, or include patterns exist and none match."""
+        if is_excluded(url, self.excludes):
+            return False
+        if self.includes and not is_excluded(url, self.includes):
+            return False
+        return True
 
 
 def compute_simhash(text, bits=SIMHASH_BITS):
@@ -516,7 +616,7 @@ MAX_SITEMAP_FILES = 50
 MAX_SITEMAP_URLS = 20000
 
 
-def fetch_sitemap_urls(session, start_url, root_netloc):
+def fetch_sitemap_urls(session, start_url, url_rules):
     """Find sitemap(s) via robots.txt or the conventional /sitemap.xml path,
     and return the set of same-site URLs they list. Used for real orphan-page
     detection: a page can only be *discovered* by a link-based crawl, so
@@ -573,8 +673,8 @@ def fetch_sitemap_urls(session, start_url, root_netloc):
             elif local_tag == "urlset":
                 for loc in root.iter():
                     if loc.tag.split("}")[-1] == "loc" and loc.text:
-                        url_norm = normalize_url(loc.text.strip())
-                        if same_site(urlparse(url_norm).netloc, root_netloc):
+                        url_norm = url_rules.clean(loc.text.strip())
+                        if url_rules.is_internal(urlparse(url_norm).netloc):
                             found_urls.add(url_norm)
         except (requests.exceptions.RequestException, ET.ParseError):
             continue
@@ -820,12 +920,107 @@ def check_external_links(state, user_agent):
     state["external_link_issues"] = issues
 
 
+def check_sitemap_url(session, url, user_agent, robots_parser):
+    """Fetch one sitemap URL the link crawl never reached and judge its
+    indexability the same way crawled pages are judged."""
+    page = {"url": url, "status": None, "is_html": False, "robots_meta": None,
+            "x_robots_tag": None, "canonical": None}
+    if robots_parser is not None:
+        try:
+            if not robots_parser.can_fetch(user_agent, url):
+                page["status"] = "blocked"
+                return page
+        except Exception:
+            pass
+    try:
+        resp, _chain, _loop = fetch_with_redirects(session, url)
+    except requests.exceptions.RequestException:
+        page["status"] = "error"
+        return page
+    page["status"] = resp.status_code
+    page["x_robots_tag"] = resp.headers.get("X-Robots-Tag")
+    if resp.is_redirect:
+        page["redirect_url"] = urljoin(url, resp.headers.get("Location", ""))
+    elif "text/html" in resp.headers.get("Content-Type", ""):
+        page["is_html"] = True
+        soup = BeautifulSoup(resp.text, "html.parser")
+        robots_meta = soup.find("meta", attrs={"name": re.compile("^robots$", re.I)})
+        if robots_meta and robots_meta.get("content"):
+            page["robots_meta"] = robots_meta["content"].strip()
+        canonical = soup.find("link", attrs={"rel": re.compile("canonical", re.I)})
+        if canonical and canonical.get("href"):
+            page["canonical"] = canonical["href"].strip()
+    return page
+
+
+def find_nonindexable_sitemap_urls(state, session, sitemap_urls, url_rules, user_agent, robots_parser):
+    """Sitemaps should list only indexable, 200-status URLs. Report every
+    sitemap URL that redirects, errors, is noindex, canonicalizes elsewhere
+    or is blocked. Crawled pages are judged from the crawl; sitemap-only
+    (orphan) URLs are fetched once, skipping any the URL rules exclude."""
+    results = []
+    crawled = {p["url"]: p for p in state["pages"]}
+    for url in sorted(sitemap_urls & crawled.keys()):
+        p = crawled[url]
+        if p.get("indexable") is False:
+            results.append({"url": url, "status": p.get("status"),
+                            "reason": p.get("indexability_reason"), "linked": True})
+
+    orphans = [u for u in sorted(sitemap_urls - crawled.keys()) if url_rules.in_scope(u)]
+    to_check = orphans[:MAX_SITEMAP_ORPHAN_CHECKS]
+    state["sitemap_to_check"] = len(to_check)
+    state["sitemap_checked"] = 0
+    for url in to_check:
+        if state["stop"]:
+            break
+        page = check_sitemap_url(session, url, user_agent, robots_parser)
+        state["sitemap_checked"] += 1
+        indexable, reason = compute_indexability(page, user_agent)
+        if indexable is False:
+            results.append({"url": url, "status": page["status"], "reason": reason, "linked": False})
+    state["sitemap_nonindexable"] = results
+
+
+def compute_link_scores(pages, incoming_links):
+    """PageRank over the internal links between crawled URLs, scaled 0-100
+    on a log scale (as Screaming Frog does), so the spread between strong and
+    weak pages is readable. Redirects pass their score to their target."""
+    nodes = [p["url"] for p in pages]
+    if not nodes:
+        return {}
+    node_set = set(nodes)
+    outlinks = defaultdict(set)  # only ever holds non-empty sets: read with .get()
+    for target, sources in incoming_links.items():
+        if target in node_set:
+            for src in sources:
+                if src in node_set and src != target:
+                    outlinks[src].add(target)
+
+    n = len(nodes)
+    rank = {u: 1.0 / n for u in nodes}
+    d = LINK_SCORE_DAMPING
+    for _ in range(LINK_SCORE_ITERATIONS):
+        dangling = sum(rank[u] for u in nodes if not outlinks.get(u))
+        new = {u: (1 - d) / n + d * dangling / n for u in nodes}
+        for src, targets in outlinks.items():
+            share = d * rank[src] / len(targets)
+            for t in targets:
+                new[t] += share
+        rank = new
+
+    lo, hi = min(rank.values()), max(rank.values())
+    if hi - lo < 1e-12:
+        return {u: 100 for u in nodes}
+    span = log(hi) - log(lo)
+    return {u: round(100 * (log(r) - log(lo)) / span) for u, r in rank.items()}
+
+
 def crawl_worker(crawl_id, start_url, max_pages, max_depth, respect_robots, delay,
-                  user_agent=DEFAULT_USER_AGENT, exclude_patterns=None):
+                  user_agent=DEFAULT_USER_AGENT, exclude_patterns=None, url_rules=None):
     state = CRAWLS[crawl_id]
     root_parsed = urlparse(start_url)
     root_netloc = root_parsed.netloc
-    compiled_excludes = compile_exclude_patterns(exclude_patterns or [])
+    rules = UrlRules(root_netloc, url_rules, exclude_patterns)
 
     session = requests.Session()
     session.headers.update({"User-Agent": user_agent})
@@ -848,11 +1043,12 @@ def crawl_worker(crawl_id, start_url, max_pages, max_depth, respect_robots, dela
             robots_parser = None
 
     queue = deque()
-    queue.append((normalize_url(start_url), 0, None))
+    # The start URL is always crawled, even if include rules wouldn't match it.
+    queue.append((rules.clean(start_url), 0, None))
     visited = set()
-    visited.add(normalize_url(start_url))
+    visited.add(rules.clean(start_url))
 
-    sitemap_urls, sitemap_found = fetch_sitemap_urls(session, start_url, root_netloc)
+    sitemap_urls, sitemap_found = fetch_sitemap_urls(session, start_url, rules)
     state["sitemap_found"] = sitemap_found
     state["sitemap_total"] = len(sitemap_urls)
 
@@ -921,11 +1117,11 @@ def crawl_worker(crawl_id, start_url, max_pages, max_depth, respect_robots, dela
                 page["final_url"] = chain[-1]["url"]
                 page["final_status"] = chain[-1]["status"]
 
-                target_norm = normalize_url(target)
+                target_norm = rules.clean(target)
                 target_parsed = urlparse(target_norm)
-                if target_parsed.scheme in ("http", "https") and same_site(target_parsed.netloc, root_netloc):
+                if target_parsed.scheme in ("http", "https") and rules.is_internal(target_parsed.netloc):
                     state["incoming_links"][target_norm].add(url)
-                    if is_excluded(target_norm, compiled_excludes):
+                    if not rules.in_scope(target_norm):
                         state["excluded_count"] = state.get("excluded_count", 0) + 1
                     elif target_norm not in visited and len(visited) < max_pages * 3:
                         # Same depth: following a redirect isn't a click deeper.
@@ -950,14 +1146,14 @@ def crawl_worker(crawl_id, start_url, max_pages, max_depth, respect_robots, dela
                 links = get_links(resp.url, soup)
                 internal, external = 0, 0
                 for link in links:
-                    link_norm = normalize_url(link)
-                    link_parsed = urlparse(link_norm)
+                    link_parsed = urlparse(link)
                     if link_parsed.scheme not in ("http", "https"):
                         continue
-                    if same_site(link_parsed.netloc, root_netloc):
+                    if rules.is_internal(link_parsed.netloc):
+                        link_norm = rules.clean(link)
                         internal += 1
                         state["incoming_links"][link_norm].add(url)
-                        if is_excluded(link_norm, compiled_excludes):
+                        if not rules.in_scope(link_norm):
                             state["excluded_count"] = state.get("excluded_count", 0) + 1
                         elif (
                             link_norm not in visited
@@ -967,6 +1163,7 @@ def crawl_worker(crawl_id, start_url, max_pages, max_depth, respect_robots, dela
                             visited.add(link_norm)
                             queue.append((link_norm, depth + 1, url))
                     else:
+                        link_norm = normalize_url(link)
                         external += 1
                         ext = state["external_links"]
                         if link_norm in ext or len(ext) < MAX_EXTERNAL_CHECKS:
@@ -987,12 +1184,20 @@ def crawl_worker(crawl_id, start_url, max_pages, max_depth, respect_robots, dela
         if delay > 0:
             time.sleep(delay)
 
-    # Fill in incoming-link counts now that the whole graph has been discovered.
+    # Fill in incoming-link counts and link scores now that the whole graph has been discovered.
+    scores = compute_link_scores(state["pages"], state["incoming_links"])
     for page in state["pages"]:
         page["incoming_links_count"] = len(state["incoming_links"].get(page["url"], set()))
+        page["link_score"] = scores.get(page["url"])
 
     crawled_urls = {p["url"] for p in state["pages"]}
-    state["sitemap_orphans"] = sorted(sitemap_urls - crawled_urls)[:500]
+    # URLs the URL rules keep out of scope aren't orphans: the crawl was told to skip them.
+    state["sitemap_orphans"] = sorted(u for u in sitemap_urls - crawled_urls if rules.in_scope(u))[:500]
+
+    if sitemap_urls and not state["stop"]:
+        state["phase"] = "sitemap"
+        save_crawl_to_db(crawl_id, state)
+        find_nonindexable_sitemap_urls(state, session, sitemap_urls, rules, user_agent, robots_parser)
 
     if state["external_links"] and not state["stop"]:
         state["phase"] = "external"
@@ -1007,12 +1212,13 @@ def crawl_worker(crawl_id, start_url, max_pages, max_depth, respect_robots, dela
 
 
 def launch_crawl(url, max_pages, max_depth, respect_robots, delay, label=None, schedule_id=None,
-                  user_agent=None, exclude_patterns=None):
+                  user_agent=None, exclude_patterns=None, url_rules=None):
     """Create the in-memory + persisted state for a new crawl and start its
     background thread. Shared by the manual /api/crawl endpoint and the
     scheduler, so scheduled runs behave identically to manual ones."""
     user_agent = user_agent or DEFAULT_USER_AGENT
     exclude_patterns = exclude_patterns or []
+    url_rules = {**empty_url_rules(), **(url_rules or {})}
     crawl_id = uuid.uuid4().hex[:12]
     with LOCK:
         CRAWLS[crawl_id] = {
@@ -1028,7 +1234,11 @@ def launch_crawl(url, max_pages, max_depth, respect_robots, delay, label=None, s
             "respect_robots": respect_robots,
             "user_agent": user_agent,
             "exclude_patterns": exclude_patterns,
+            "url_rules": url_rules,
             "excluded_count": 0,
+            "sitemap_nonindexable": [],
+            "sitemap_checked": 0,
+            "sitemap_to_check": 0,
             "started_at": time.time(),
             "finished_at": None,
             "incoming_links": defaultdict(set),
@@ -1050,7 +1260,7 @@ def launch_crawl(url, max_pages, max_depth, respect_robots, delay, label=None, s
 
     thread = threading.Thread(
         target=crawl_worker,
-        args=(crawl_id, url, max_pages, max_depth, respect_robots, delay, user_agent, exclude_patterns),
+        args=(crawl_id, url, max_pages, max_depth, respect_robots, delay, user_agent, exclude_patterns, url_rules),
         daemon=True,
     )
     thread.start()
@@ -1107,6 +1317,7 @@ def start_crawl():
     crawl_id = launch_crawl(
         url, max_pages, max_depth, respect_robots, delay,
         label=label, user_agent=user_agent, exclude_patterns=exclude_patterns,
+        url_rules=parse_url_rules(body),
     )
     return jsonify({"crawl_id": crawl_id, "max_depth": max_depth})
 
@@ -1196,6 +1407,13 @@ def build_client_report(crawl):
 
     for orphan_url in crawl.get("sitemap_orphans", []):
         medium.append({"issue": "Orphan page (in sitemap, not linked)", "url": orphan_url, "detail": ""})
+
+    for item in crawl.get("sitemap_nonindexable", []):
+        where = "" if item.get("linked") else " (not linked internally)"
+        medium.append({
+            "issue": "Non-indexable URL in sitemap", "url": item["url"],
+            "detail": f"{item.get('reason')}{where}",
+        })
 
     for ext in crawl.get("external_link_issues", []):
         if ext["issue"] == "Broken external link":
@@ -1288,7 +1506,12 @@ def schedule_crawl_kwargs(row):
         patterns = json.loads(raw) if raw else []
     except (json.JSONDecodeError, TypeError):
         patterns = []
-    return {"user_agent": ua or DEFAULT_USER_AGENT, "exclude_patterns": patterns}
+    raw_rules = row["url_rules"] if "url_rules" in keys else None
+    try:
+        rules = json.loads(raw_rules) if raw_rules else empty_url_rules()
+    except (json.JSONDecodeError, TypeError):
+        rules = empty_url_rules()
+    return {"user_agent": ua or DEFAULT_USER_AGENT, "exclude_patterns": patterns, "url_rules": rules}
 
 
 def run_due_schedules():
@@ -1361,6 +1584,10 @@ def crawl_status(crawl_id):
         "external_link_issues": state.get("external_link_issues", []),
         "external_total": state.get("external_total", 0),
         "external_checked": state.get("external_checked", 0),
+        "url_rules": state.get("url_rules", empty_url_rules()),
+        "sitemap_nonindexable": state.get("sitemap_nonindexable", []),
+        "sitemap_checked": state.get("sitemap_checked", 0),
+        "sitemap_to_check": state.get("sitemap_to_check", 0),
         "phase": state.get("phase"),
     })
 
@@ -1433,11 +1660,11 @@ def create_schedule():
             INSERT INTO schedules (id, url, label, max_pages, max_depth, delay,
                                     respect_robots, frequency_hours, next_run_at,
                                     last_crawl_id, enabled, created_at,
-                                    user_agent, exclude_patterns)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                                    user_agent, exclude_patterns, url_rules)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         """, (schedule_id, url, label, max_pages, max_depth, delay,
               int(respect_robots), frequency_hours, now, None, 1, now,
-              user_agent, json.dumps(exclude_patterns)))
+              user_agent, json.dumps(exclude_patterns), json.dumps(parse_url_rules(body))))
         conn.commit()
         conn.close()
 
@@ -1570,7 +1797,7 @@ def export_crawl(crawl_id):
         "canonical", "canonical_count", "robots_meta", "word_count", "json_ld_types", "json_ld_count",
         "json_ld_errors", "html_lang", "hreflang", "images_total", "images_missing_alt",
         "images_broken", "images_oversized", "internal_links_count",
-        "external_links_count", "incoming_links_count",
+        "external_links_count", "incoming_links_count", "link_score",
     ]
     buf = io.StringIO()
     writer = csv.DictWriter(buf, fieldnames=fieldnames, extrasaction="ignore")
