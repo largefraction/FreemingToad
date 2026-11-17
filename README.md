@@ -31,6 +31,24 @@ fetch arbitrary external sites due to CORS), frontend shows live results.
 
 Results update live as pages are crawled, and you can export everything to CSV.
 
+## List mode
+
+Switch **Mode** to **List** to audit a pasted set of URLs (up to 2,000) instead of crawling. Each URL is fetched once and gets the same checks as a crawled page. Links aren't followed, and redirects are reported rather than followed, which makes list mode useful for checking a client's priority pages or a migration redirect map.
+
+## Custom extraction and search
+
+Open **Custom extraction & search** to add your own columns:
+- **Extraction** pulls a value out of every page with a CSS selector, an XPath expression, or a regex. CSS and XPath return the element's text, or an attribute if you name one (e.g. `content`, `href`). Regex runs on the HTML source and returns the first capture group. Results show in the **Custom** tab and the CSV export.
+- **Search** flags pages that contain, or don't contain, a piece of text or a regex, searching either the visible page text or the full HTML source. Examples: an old phone number, leftover "lorem ipsum", or pages missing the GTM snippet.
+
+XPath needs the `lxml` package (`pip install lxml`). CSS and regex work without it.
+
+## PageSpeed Insights
+
+Open **PageSpeed Insights**, tick **Run PageSpeed Insights after the crawl**, and choose a device and how many URLs to test (up to 100). The tool tests the strongest-linked indexable pages (in list mode, the first ones in your list) and shows the performance score, lab metrics, and real-user Core Web Vitals in the **PageSpeed** tab. Field data comes from the Chrome UX Report; when a URL has too little traffic, Google falls back to site-wide data, and the table says so.
+
+Without an API key Google allows very few requests. A free key from Google Cloud (enable the PageSpeed Insights API) raises the limit substantially. Paste it into the form and click **Save key**; it's stored only in your local database.
+
 ## URL rules
 
 Open **URL rules** under the crawl form to control what gets crawled:

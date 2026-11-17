@@ -19,6 +19,13 @@ from urllib.robotparser import RobotFileParser
 
 import requests
 from bs4 import BeautifulSoup
+import soupsieve
+
+try:  # optional: only XPath extraction needs lxml
+    from lxml import etree as lxml_etree
+    from lxml import html as lxml_html
+except ImportError:
+    lxml_etree = lxml_html = None
 from flask import Flask, jsonify, request, send_file, render_template
 
 app = Flask(__name__)
@@ -94,6 +101,20 @@ EXTERNAL_CHECK_WORKERS = 8
 MAX_EXTERNAL_SOURCES = 5  # referring pages kept per external URL, for the issue detail
 # Statuses that usually mean "this site blocks bots", not "this link is dead".
 BOT_BLOCK_STATUSES = {401, 403, 429, 999}
+
+# Custom extraction / search
+MAX_CUSTOM_RULES = 10
+MAX_EXTRACT_VALUES = 10
+MAX_EXTRACT_VALUE_LEN = 300
+
+# List mode
+MAX_LIST_URLS = 2000
+
+# PageSpeed Insights
+PSI_ENDPOINT = "https://www.googleapis.com/pagespeedonline/v5/runPagespeed"
+PSI_TIMEOUT = 120
+PSI_WORKERS = 4
+PSI_MAX_URLS = 100
 
 # Sitemap URLs that the link crawl never reached are fetched once after the
 # crawl so their indexability can be judged too (capped for politeness).
@@ -182,9 +203,36 @@ def init_db():
             except sqlite3.OperationalError:
                 pass  # column already exists
 
+        conn.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)")
+        for col in ("extras TEXT",):
+            try:
+                conn.execute(f"ALTER TABLE schedules ADD COLUMN {col}")
+            except sqlite3.OperationalError:
+                pass  # column already exists
+
         # Any crawl still marked "running" from before a restart can no
         # longer actually be running (its background thread is gone).
         conn.execute("UPDATE crawls SET status='interrupted' WHERE status='running'")
+        conn.commit()
+        conn.close()
+
+
+def get_setting(key, default=None):
+    with DB_LOCK:
+        conn = get_db()
+        row = conn.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+        conn.close()
+    return row["value"] if row else default
+
+
+def set_setting(key, value):
+    with DB_LOCK:
+        conn = get_db()
+        if value is None:
+            conn.execute("DELETE FROM settings WHERE key=?", (key,))
+        else:
+            conn.execute("INSERT INTO settings (key, value) VALUES (?, ?) "
+                         "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
         conn.commit()
         conn.close()
 
@@ -209,6 +257,12 @@ def save_crawl_to_db(crawl_id, state):
         "url_rules": state.get("url_rules", empty_url_rules()),
         "sitemap_nonindexable": state.get("sitemap_nonindexable", []),
         "sitemap_checked": state.get("sitemap_checked", 0),
+        "custom": state.get("custom", empty_custom()),
+        "custom_errors": state.get("custom_errors", {}),
+        "mode": state.get("mode", "spider"),
+        "list_count": state.get("list_count", 0),
+        "psi_checked": state.get("psi_checked", 0),
+        "psi_total": state.get("psi_total", 0),
     })
     with DB_LOCK:
         conn = get_db()
@@ -284,6 +338,12 @@ def load_crawl_from_db(crawl_id):
         "url_rules": data.get("url_rules", empty_url_rules()),
         "sitemap_nonindexable": data.get("sitemap_nonindexable", []),
         "sitemap_checked": data.get("sitemap_checked", 0),
+        "custom": data.get("custom", empty_custom()),
+        "custom_errors": data.get("custom_errors", {}),
+        "mode": data.get("mode", "spider"),
+        "list_count": data.get("list_count", 0),
+        "psi_checked": data.get("psi_checked", 0),
+        "psi_total": data.get("psi_total", 0),
         "phase": None,
         "schedule_id": row["schedule_id"],
     }
@@ -920,6 +980,241 @@ def check_external_links(state, user_agent):
     state["external_link_issues"] = issues
 
 
+def empty_custom():
+    return {"extractions": [], "searches": [],
+            "psi": {"enabled": False, "strategy": "mobile", "max_urls": 10}}
+
+
+class RuleError(ValueError):
+    pass
+
+
+def parse_custom(body):
+    """Read and validate custom extraction, custom search and PageSpeed
+    settings from a request body. Raises RuleError with a readable message."""
+    extractions, searches = [], []
+    for i, r in enumerate((body.get("extractions") or [])[:MAX_CUSTOM_RULES]):
+        expr = (r.get("expr") or "").strip()
+        if not expr:
+            continue
+        kind = r.get("type") if r.get("type") in ("css", "xpath", "regex") else "css"
+        name = (r.get("name") or "").strip()[:60] or f"Extract {i + 1}"
+        attr = (r.get("attr") or "").strip()[:60]
+        try:
+            if kind == "css":
+                soupsieve.compile(expr)
+            elif kind == "xpath":
+                if lxml_etree is None:
+                    raise RuleError("XPath extraction needs the lxml package. Run: pip install lxml")
+                lxml_etree.XPath(expr)
+            else:
+                re.compile(expr)
+        except RuleError:
+            raise
+        except Exception as e:
+            detail = (str(e).splitlines() or ["invalid"])[0][:120]
+            raise RuleError(f'Extraction "{name}" has an invalid {"XPath" if kind == "xpath" else kind.upper()} expression: {detail}')
+        extractions.append({"name": name, "type": kind, "expr": expr, "attr": attr if kind != "regex" else ""})
+
+    for i, r in enumerate((body.get("searches") or [])[:MAX_CUSTOM_RULES]):
+        pattern = (r.get("pattern") or "").strip()
+        if not pattern:
+            continue
+        name = (r.get("name") or "").strip()[:60] or f"Search {i + 1}"
+        kind = "regex" if r.get("type") == "regex" else "text"
+        if kind == "regex":
+            try:
+                re.compile(pattern)
+            except re.error as e:
+                raise RuleError(f'Search "{name}" has an invalid regex: {e}')
+        searches.append({
+            "name": name, "pattern": pattern, "type": kind,
+            "mode": "missing" if r.get("mode") == "missing" else "contains",
+            "scope": "html" if r.get("scope") == "html" else "text",
+        })
+
+    names = [r["name"] for r in extractions] + [r["name"] for r in searches]
+    dupes = {n for n in names if names.count(n) > 1}
+    if dupes:
+        raise RuleError(f"Each extraction and search needs a unique name (repeated: {', '.join(sorted(dupes))})")
+
+    psi_in = body.get("psi") or {}
+    try:
+        max_urls = int(psi_in.get("max_urls", 10))
+    except (TypeError, ValueError):
+        max_urls = 10
+    psi = {
+        "enabled": bool(psi_in.get("enabled", False)),
+        "strategy": "desktop" if psi_in.get("strategy") == "desktop" else "mobile",
+        "max_urls": max(1, min(max_urls, PSI_MAX_URLS)),
+    }
+    return {"extractions": extractions, "searches": searches, "psi": psi}
+
+
+class CustomRules:
+    """Compiled custom extraction and search rules, run against each HTML page."""
+
+    def __init__(self, custom):
+        custom = custom or empty_custom()
+        self.extractions = []
+        for r in custom.get("extractions", []):
+            if r["type"] == "css":
+                compiled = soupsieve.compile(r["expr"])
+            elif r["type"] == "xpath":
+                compiled = lxml_etree.XPath(r["expr"]) if lxml_etree is not None else None
+            else:
+                compiled = re.compile(r["expr"], re.I)
+            self.extractions.append((r, compiled))
+        self.searches = []
+        for r in custom.get("searches", []):
+            if r["type"] == "regex":
+                compiled = re.compile(r["pattern"], re.I)
+            else:
+                compiled = re.compile(re.escape(r["pattern"]), re.I)
+            self.searches.append((r, compiled))
+
+    def __bool__(self):
+        return bool(self.extractions or self.searches)
+
+    @staticmethod
+    def _clean(value):
+        value = re.sub(r"\s+", " ", str(value)).strip()
+        return value[:MAX_EXTRACT_VALUE_LEN]
+
+    def run(self, html, soup, errors):
+        """Return (extract, search): {name: [values]} and {name: match count}."""
+        extract, search = {}, {}
+        tree = None
+        page_text = None
+        for rule, compiled in self.extractions:
+            values = []
+            try:
+                if rule["type"] == "css":
+                    for el in compiled.select(soup, limit=MAX_EXTRACT_VALUES):
+                        v = el.get(rule["attr"]) if rule["attr"] else el.get_text(" ", strip=True)
+                        if isinstance(v, list):
+                            v = " ".join(v)
+                        if v:
+                            values.append(self._clean(v))
+                elif rule["type"] == "xpath":
+                    if compiled is None:
+                        errors[rule["name"]] = "XPath extraction needs the lxml package. Run: pip install lxml"
+                        continue
+                    if tree is None:
+                        tree = lxml_html.fromstring(html)
+                    result = compiled(tree)
+                    if not isinstance(result, list):
+                        result = [result]
+                    for item in result[:MAX_EXTRACT_VALUES]:
+                        if hasattr(item, "tag"):
+                            v = item.get(rule["attr"]) if rule["attr"] else item.text_content()
+                        else:
+                            v = item
+                        if v is not None and str(v).strip():
+                            values.append(self._clean(v))
+                else:
+                    for m in compiled.finditer(html):
+                        v = m.group(1) if compiled.groups else m.group(0)
+                        if v:
+                            values.append(self._clean(v))
+                        if len(values) >= MAX_EXTRACT_VALUES:
+                            break
+            except Exception as e:  # a bad page shouldn't stop the crawl
+                errors[rule["name"]] = str(e)[:200]
+            extract[rule["name"]] = values
+
+        for rule, compiled in self.searches:
+            if rule["scope"] == "html":
+                haystack = html
+            else:
+                if page_text is None:
+                    page_text = soup.get_text(" ", strip=True)
+                haystack = page_text
+            search[rule["name"]] = sum(1 for _ in compiled.finditer(haystack))
+        return extract, search
+
+
+def parse_psi_response(data, strategy):
+    """Pull the headline numbers out of a PageSpeed Insights v5 response."""
+    out = {"strategy": strategy, "score": None, "lab_lcp_ms": None, "lab_tbt_ms": None,
+           "lab_cls": None, "field_source": None, "field": {}, "error": None}
+    lh = data.get("lighthouseResult") or {}
+    perf = (lh.get("categories") or {}).get("performance") or {}
+    if perf.get("score") is not None:
+        out["score"] = round(perf["score"] * 100)
+    audits = lh.get("audits") or {}
+
+    def num(audit_id):
+        v = (audits.get(audit_id) or {}).get("numericValue")
+        return v if isinstance(v, (int, float)) else None
+
+    lcp, tbt, cls = num("largest-contentful-paint"), num("total-blocking-time"), num("cumulative-layout-shift")
+    out["lab_lcp_ms"] = round(lcp) if lcp is not None else None
+    out["lab_tbt_ms"] = round(tbt) if tbt is not None else None
+    out["lab_cls"] = round(cls, 3) if cls is not None else None
+
+    # Field data (Chrome UX Report). PSI falls back to origin-level data when
+    # the URL itself has too little traffic, and says so with origin_fallback.
+    le = data.get("loadingExperience") or {}
+    metrics = le.get("metrics") or {}
+    if metrics:
+        out["field_source"] = "origin" if le.get("origin_fallback") else "url"
+        for key, label in (("LARGEST_CONTENTFUL_PAINT_MS", "lcp"),
+                           ("INTERACTION_TO_NEXT_PAINT", "inp"),
+                           ("CUMULATIVE_LAYOUT_SHIFT_SCORE", "cls")):
+            m = metrics.get(key)
+            if not m:
+                continue
+            value = m.get("percentile")
+            if label == "cls" and value is not None:
+                value = value / 100  # PSI reports CLS percentile multiplied by 100
+            out["field"][label] = {"value": value, "category": m.get("category")}
+    return out
+
+
+def run_pagespeed(url, strategy, api_key):
+    params = {"url": url, "strategy": strategy, "category": "performance"}
+    if api_key:
+        params["key"] = api_key
+    try:
+        resp = requests.get(PSI_ENDPOINT, params=params, timeout=PSI_TIMEOUT)
+        data = resp.json()
+    except requests.exceptions.RequestException as e:
+        return {"strategy": strategy, "error": f"Request failed: {str(e)[:150]}"}
+    except ValueError:
+        return {"strategy": strategy, "error": f"Unreadable response (HTTP {resp.status_code})"}
+    if resp.status_code != 200 or "error" in data:
+        msg = ((data.get("error") or {}).get("message") or f"HTTP {resp.status_code}")
+        return {"strategy": strategy, "error": msg[:200]}
+    return parse_psi_response(data, strategy)
+
+
+def pick_psi_urls(state, limit):
+    """List mode: the list order. Spider mode: the strongest-linked pages,
+    which are usually the templates that matter (home, hubs, key pages)."""
+    candidates = [p for p in state["pages"]
+                  if p.get("is_html") and p.get("status") == 200 and p.get("indexable")]
+    if state.get("mode") != "list":
+        candidates.sort(key=lambda p: (p.get("depth", 0) != 0, -(p.get("link_score") or 0)))
+    return candidates[:limit]
+
+
+def run_pagespeed_checks(state):
+    psi = state["custom"]["psi"]
+    targets = pick_psi_urls(state, psi["max_urls"])
+    state["psi_total"] = len(targets)
+    state["psi_checked"] = 0
+    api_key = get_setting("psi_api_key")
+
+    def work(page):
+        return page, run_pagespeed(page["url"], psi["strategy"], api_key)
+
+    with ThreadPoolExecutor(max_workers=PSI_WORKERS) as pool:
+        for page, result in pool.map(work, targets):
+            page["psi"] = result
+            state["psi_checked"] += 1
+
+
 def check_sitemap_url(session, url, user_agent, robots_parser):
     """Fetch one sitemap URL the link crawl never reached and judge its
     indexability the same way crawled pages are judged."""
@@ -1016,8 +1311,12 @@ def compute_link_scores(pages, incoming_links):
 
 
 def crawl_worker(crawl_id, start_url, max_pages, max_depth, respect_robots, delay,
-                  user_agent=DEFAULT_USER_AGENT, exclude_patterns=None, url_rules=None):
+                  user_agent=DEFAULT_USER_AGENT, exclude_patterns=None, url_rules=None,
+                  custom=None, list_urls=None):
     state = CRAWLS[crawl_id]
+    list_mode = bool(list_urls)
+    custom_rules = CustomRules(custom)
+    custom_errors = state["custom_errors"]
     root_parsed = urlparse(start_url)
     root_netloc = root_parsed.netloc
     rules = UrlRules(root_netloc, url_rules, exclude_patterns)
@@ -1043,12 +1342,18 @@ def crawl_worker(crawl_id, start_url, max_pages, max_depth, respect_robots, dela
             robots_parser = None
 
     queue = deque()
-    # The start URL is always crawled, even if include rules wouldn't match it.
-    queue.append((rules.clean(start_url), 0, None))
     visited = set()
-    visited.add(rules.clean(start_url))
-
-    sitemap_urls, sitemap_found = fetch_sitemap_urls(session, start_url, rules)
+    if list_mode:
+        # List mode: audit exactly these URLs, in order, without following links.
+        for list_url in list_urls:
+            queue.append((list_url, 0, None))
+            visited.add(list_url)
+        sitemap_urls, sitemap_found = set(), False
+    else:
+        # The start URL is always crawled, even if include rules wouldn't match it.
+        queue.append((rules.clean(start_url), 0, None))
+        visited.add(rules.clean(start_url))
+        sitemap_urls, sitemap_found = fetch_sitemap_urls(session, start_url, rules)
     state["sitemap_found"] = sitemap_found
     state["sitemap_total"] = len(sitemap_urls)
 
@@ -1123,7 +1428,7 @@ def crawl_worker(crawl_id, start_url, max_pages, max_depth, respect_robots, dela
                     state["incoming_links"][target_norm].add(url)
                     if not rules.in_scope(target_norm):
                         state["excluded_count"] = state.get("excluded_count", 0) + 1
-                    elif target_norm not in visited and len(visited) < max_pages * 3:
+                    elif not list_mode and target_norm not in visited and len(visited) < max_pages * 3:
                         # Same depth: following a redirect isn't a click deeper.
                         visited.add(target_norm)
                         queue.append((target_norm, depth, url))
@@ -1136,6 +1441,8 @@ def crawl_worker(crawl_id, start_url, max_pages, max_depth, respect_robots, dela
                 soup = BeautifulSoup(resp.text, "html.parser")
                 seo = extract_seo_data(soup, is_html)
                 page.update(seo)
+                if custom_rules:
+                    page["extract"], page["search"] = custom_rules.run(resp.text, soup, custom_errors)
 
                 total, missing_alt, broken, oversized = audit_images(session, resp.url, soup, state)
                 page["images_total"] = total
@@ -1156,7 +1463,8 @@ def crawl_worker(crawl_id, start_url, max_pages, max_depth, respect_robots, dela
                         if not rules.in_scope(link_norm):
                             state["excluded_count"] = state.get("excluded_count", 0) + 1
                         elif (
-                            link_norm not in visited
+                            not list_mode
+                            and link_norm not in visited
                             and depth + 1 <= max_depth
                             and len(visited) < max_pages * 3
                         ):
@@ -1203,6 +1511,11 @@ def crawl_worker(crawl_id, start_url, max_pages, max_depth, respect_robots, dela
         state["phase"] = "external"
         save_crawl_to_db(crawl_id, state)
         check_external_links(state, user_agent)
+
+    if state["custom"]["psi"]["enabled"] and not state["stop"]:
+        state["phase"] = "pagespeed"
+        save_crawl_to_db(crawl_id, state)
+        run_pagespeed_checks(state)
     state["phase"] = None
 
     state["status"] = "done"
@@ -1212,13 +1525,14 @@ def crawl_worker(crawl_id, start_url, max_pages, max_depth, respect_robots, dela
 
 
 def launch_crawl(url, max_pages, max_depth, respect_robots, delay, label=None, schedule_id=None,
-                  user_agent=None, exclude_patterns=None, url_rules=None):
+                  user_agent=None, exclude_patterns=None, url_rules=None, custom=None, list_urls=None):
     """Create the in-memory + persisted state for a new crawl and start its
     background thread. Shared by the manual /api/crawl endpoint and the
     scheduler, so scheduled runs behave identically to manual ones."""
     user_agent = user_agent or DEFAULT_USER_AGENT
     exclude_patterns = exclude_patterns or []
     url_rules = {**empty_url_rules(), **(url_rules or {})}
+    custom = custom or empty_custom()
     crawl_id = uuid.uuid4().hex[:12]
     with LOCK:
         CRAWLS[crawl_id] = {
@@ -1235,6 +1549,12 @@ def launch_crawl(url, max_pages, max_depth, respect_robots, delay, label=None, s
             "user_agent": user_agent,
             "exclude_patterns": exclude_patterns,
             "url_rules": url_rules,
+            "custom": custom,
+            "custom_errors": {},
+            "mode": "list" if list_urls else "spider",
+            "list_count": len(list_urls or []),
+            "psi_checked": 0,
+            "psi_total": 0,
             "excluded_count": 0,
             "sitemap_nonindexable": [],
             "sitemap_checked": 0,
@@ -1260,7 +1580,8 @@ def launch_crawl(url, max_pages, max_depth, respect_robots, delay, label=None, s
 
     thread = threading.Thread(
         target=crawl_worker,
-        args=(crawl_id, url, max_pages, max_depth, respect_robots, delay, user_agent, exclude_patterns, url_rules),
+        args=(crawl_id, url, max_pages, max_depth, respect_robots, delay, user_agent, exclude_patterns,
+              url_rules, custom, list_urls),
         daemon=True,
     )
     thread.start()
@@ -1291,14 +1612,49 @@ def resolve_user_agent(body):
     return preset["value"]
 
 
+def parse_list_urls(raw, url_rules):
+    """One URL per line; scheme added if missing; cleaned with the URL rules
+    (so stripped parameters apply); duplicates dropped, order kept."""
+    out, seen = [], set()
+    for line in (raw or "").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if not line.startswith(("http://", "https://")):
+            line = "https://" + line
+        cleaned = url_rules.clean(line)
+        if cleaned not in seen:
+            seen.add(cleaned)
+            out.append(cleaned)
+        if len(out) >= MAX_LIST_URLS:
+            break
+    return out
+
+
 @app.route("/api/crawl", methods=["POST"])
 def start_crawl():
     body = request.get_json(force=True)
-    url = body.get("url", "").strip()
-    if not url:
-        return jsonify({"error": "URL is required"}), 400
-    if not url.startswith(("http://", "https://")):
-        url = "https://" + url
+    try:
+        custom = parse_custom(body)
+    except RuleError as e:
+        return jsonify({"error": str(e)}), 400
+    url_rules = parse_url_rules(body)
+
+    list_urls = None
+    if body.get("mode") == "list":
+        first = next((l.strip() for l in (body.get("list_urls") or "").splitlines() if l.strip()), "")
+        if not first:
+            return jsonify({"error": "Paste at least one URL to audit"}), 400
+        if not first.startswith(("http://", "https://")):
+            first = "https://" + first
+        list_urls = parse_list_urls(body.get("list_urls"), UrlRules(urlparse(first).netloc, url_rules))
+        url = list_urls[0]
+    else:
+        url = body.get("url", "").strip()
+        if not url:
+            return jsonify({"error": "URL is required"}), 400
+        if not url.startswith(("http://", "https://")):
+            url = "https://" + url
 
     label = (body.get("label") or "").strip()[:200] or None
     max_pages = int(body.get("max_pages", 100))
@@ -1313,13 +1669,30 @@ def start_crawl():
     max_pages = max(1, min(max_pages, 2000))
     max_depth = max(0, min(max_depth, 10))
     delay = max(0.0, min(delay, 3.0))
+    if list_urls:
+        max_pages, max_depth = len(list_urls), 0
 
     crawl_id = launch_crawl(
         url, max_pages, max_depth, respect_robots, delay,
         label=label, user_agent=user_agent, exclude_patterns=exclude_patterns,
-        url_rules=parse_url_rules(body),
+        url_rules=url_rules, custom=custom, list_urls=list_urls,
     )
     return jsonify({"crawl_id": crawl_id, "max_depth": max_depth})
+
+
+@app.route("/api/settings", methods=["GET"])
+def get_settings():
+    key = get_setting("psi_api_key") or ""
+    return jsonify({"psi_key_set": bool(key), "psi_key_hint": ("…" + key[-4:]) if key else ""})
+
+
+@app.route("/api/settings", methods=["POST"])
+def update_settings():
+    body = request.get_json(force=True)
+    if "psi_api_key" in body:
+        key = (body.get("psi_api_key") or "").strip()[:200]
+        set_setting("psi_api_key", key or None)
+    return get_settings()
 
 
 def is_broken_status(status):
@@ -1407,6 +1780,26 @@ def build_client_report(crawl):
 
     for orphan_url in crawl.get("sitemap_orphans", []):
         medium.append({"issue": "Orphan page (in sitemap, not linked)", "url": orphan_url, "detail": ""})
+
+    custom = crawl.get("custom") or empty_custom()
+    search_rules = {r["name"]: r for r in custom.get("searches", [])}
+    for p in pages:
+        for name, count in (p.get("search") or {}).items():
+            rule = search_rules.get(name)
+            if not rule:
+                continue
+            if rule["mode"] == "contains" and count:
+                medium.append({"issue": f"Custom search found: {name}", "url": p["url"], "detail": f"{count} match(es)"})
+            elif rule["mode"] == "missing" and not count:
+                medium.append({"issue": f"Custom search missing: {name}", "url": p["url"], "detail": ""})
+        psi = p.get("psi") or {}
+        if psi.get("score") is not None and psi["score"] < 50:
+            medium.append({"issue": "Poor PageSpeed score", "url": p["url"], "detail": f"{psi['score']}/100 ({psi['strategy']})"})
+        slow = [k.upper() for k, m in (psi.get("field") or {}).items() if m.get("category") == "SLOW"]
+        if slow:
+            where = "origin-level data" if psi.get("field_source") == "origin" else "this URL"
+            high.append({"issue": "Core Web Vitals failing (real users)", "url": p["url"],
+                         "detail": f"{', '.join(slow)} poor, {where}"})
 
     for item in crawl.get("sitemap_nonindexable", []):
         where = "" if item.get("linked") else " (not linked internally)"
@@ -1511,7 +1904,13 @@ def schedule_crawl_kwargs(row):
         rules = json.loads(raw_rules) if raw_rules else empty_url_rules()
     except (json.JSONDecodeError, TypeError):
         rules = empty_url_rules()
-    return {"user_agent": ua or DEFAULT_USER_AGENT, "exclude_patterns": patterns, "url_rules": rules}
+    raw_extras = row["extras"] if "extras" in keys else None
+    try:
+        extras = json.loads(raw_extras) if raw_extras else {}
+    except (json.JSONDecodeError, TypeError):
+        extras = {}
+    return {"user_agent": ua or DEFAULT_USER_AGENT, "exclude_patterns": patterns, "url_rules": rules,
+            "custom": extras.get("custom") or empty_custom()}
 
 
 def run_due_schedules():
@@ -1588,6 +1987,12 @@ def crawl_status(crawl_id):
         "sitemap_nonindexable": state.get("sitemap_nonindexable", []),
         "sitemap_checked": state.get("sitemap_checked", 0),
         "sitemap_to_check": state.get("sitemap_to_check", 0),
+        "custom": state.get("custom", empty_custom()),
+        "custom_errors": state.get("custom_errors", {}),
+        "mode": state.get("mode", "spider"),
+        "list_count": state.get("list_count", 0),
+        "psi_checked": state.get("psi_checked", 0),
+        "psi_total": state.get("psi_total", 0),
         "phase": state.get("phase"),
     })
 
@@ -1633,6 +2038,10 @@ def list_schedules():
 @app.route("/api/schedules", methods=["POST"])
 def create_schedule():
     body = request.get_json(force=True)
+    try:
+        custom = parse_custom(body)
+    except RuleError as e:
+        return jsonify({"error": str(e)}), 400
     url = body.get("url", "").strip()
     if not url:
         return jsonify({"error": "URL is required"}), 400
@@ -1660,11 +2069,12 @@ def create_schedule():
             INSERT INTO schedules (id, url, label, max_pages, max_depth, delay,
                                     respect_robots, frequency_hours, next_run_at,
                                     last_crawl_id, enabled, created_at,
-                                    user_agent, exclude_patterns, url_rules)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                                    user_agent, exclude_patterns, url_rules, extras)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         """, (schedule_id, url, label, max_pages, max_depth, delay,
               int(respect_robots), frequency_hours, now, None, 1, now,
-              user_agent, json.dumps(exclude_patterns), json.dumps(parse_url_rules(body))))
+              user_agent, json.dumps(exclude_patterns), json.dumps(parse_url_rules(body)),
+              json.dumps({"custom": custom})))
         conn.commit()
         conn.close()
 
@@ -1799,11 +2209,38 @@ def export_crawl(crawl_id):
         "images_broken", "images_oversized", "internal_links_count",
         "external_links_count", "incoming_links_count", "link_score",
     ]
+    custom = state.get("custom") or empty_custom()
+    extract_cols = [f"extract: {r['name']}" for r in custom.get("extractions", [])]
+    search_cols = [f"search: {r['name']}" for r in custom.get("searches", [])]
+    psi_cols = ["psi_strategy", "psi_score", "psi_lab_lcp_ms", "psi_lab_tbt_ms", "psi_lab_cls",
+                "psi_field_source", "psi_field_lcp_ms", "psi_field_lcp", "psi_field_inp_ms", "psi_field_inp",
+                "psi_field_cls", "psi_field_cls_rating", "psi_error"] if custom.get("psi", {}).get("enabled") else []
+    fieldnames = fieldnames + extract_cols + search_cols + psi_cols
+
     buf = io.StringIO()
     writer = csv.DictWriter(buf, fieldnames=fieldnames, extrasaction="ignore")
     writer.writeheader()
     for page in state["pages"]:
         row = dict(page)
+        for r in custom.get("extractions", []):
+            row[f"extract: {r['name']}"] = " | ".join((page.get("extract") or {}).get(r["name"], []))
+        for r in custom.get("searches", []):
+            row[f"search: {r['name']}"] = (page.get("search") or {}).get(r["name"], "")
+        psi = page.get("psi")
+        if psi_cols and psi:
+            field = psi.get("field") or {}
+            row.update({
+                "psi_strategy": psi.get("strategy"), "psi_score": psi.get("score"),
+                "psi_lab_lcp_ms": psi.get("lab_lcp_ms"), "psi_lab_tbt_ms": psi.get("lab_tbt_ms"),
+                "psi_lab_cls": psi.get("lab_cls"), "psi_field_source": psi.get("field_source"),
+                "psi_field_lcp_ms": (field.get("lcp") or {}).get("value"),
+                "psi_field_lcp": (field.get("lcp") or {}).get("category"),
+                "psi_field_inp_ms": (field.get("inp") or {}).get("value"),
+                "psi_field_inp": (field.get("inp") or {}).get("category"),
+                "psi_field_cls": (field.get("cls") or {}).get("value"),
+                "psi_field_cls_rating": (field.get("cls") or {}).get("category"),
+                "psi_error": psi.get("error"),
+            })
         row["json_ld_types"] = ", ".join(page.get("json_ld_types") or [])
         row["redirect_chain"] = " -> ".join(
             f"{h['url']} ({h['status']})" for h in (page.get("redirect_chain") or [])

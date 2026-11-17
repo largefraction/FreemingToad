@@ -46,7 +46,7 @@
   .controls { display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-end; }
   .field { display: flex; flex-direction: column; gap: 6px; }
   .field label { font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--text-dim); }
-  .field input[type=text], .field input[type=number] {
+  .field input[type=text], .field input[type=number], .field input[type=password] {
     background: var(--bg); border: 1px solid var(--line); color: var(--text);
     padding: 9px 10px; border-radius: 6px; font-family: var(--mono); font-size: 13px;
     min-width: 90px;
@@ -107,6 +107,13 @@
   .tree-indent { color: var(--line); }
 
   .empty { color: var(--text-dim); font-size: 13px; padding: 40px; text-align: center; }
+  .ft-input { background: var(--bg); border: 1px solid var(--line); color: var(--text); padding: 8px 10px; border-radius: 6px; font-family: var(--mono); font-size: 13px; box-sizing: border-box; }
+  .rule-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 8px; }
+  .rule-row .grow { flex: 1; min-width: 200px; }
+  .rule-x { padding: 6px 10px; font-size: 12px; }
+  .sub-label { display:block; font-size:11px; color:var(--text-dim); text-transform:uppercase; letter-spacing:0.06em; margin: 14px 0 8px; }
+  .help { font-size: 11.5px; color: var(--text-dim); margin-top: 6px; }
+  .form-error { color: var(--bad); font-size: 13px; margin-top: 10px; }
   footer { text-align: center; color: var(--text-dim); font-size: 11.5px; margin-top: 40px; }
 
   @media (max-width: 900px) {
@@ -139,7 +146,14 @@
 
   <div class="panel">
     <div class="controls">
-      <div class="field" style="flex:2;">
+      <div class="field">
+        <label for="crawlMode">Mode</label>
+        <select id="crawlMode" class="ft-input" style="padding:9px 10px;">
+          <option value="spider" selected>Spider (follow links)</option>
+          <option value="list">List (audit pasted URLs)</option>
+        </select>
+      </div>
+      <div class="field" id="urlField" style="flex:2;">
         <label for="url">Start URL</label>
         <input type="text" id="url" placeholder="https://example.com">
       </div>
@@ -147,11 +161,11 @@
         <label for="label">Label (optional)</label>
         <input type="text" id="label" placeholder="e.g. client name">
       </div>
-      <div class="field">
+      <div class="field spider-only">
         <label for="maxPages">Max pages</label>
         <input type="number" id="maxPages" value="100" min="1" max="2000">
       </div>
-      <div class="field">
+      <div class="field spider-only">
         <label for="maxDepth">Max depth</label>
         <input type="number" id="maxDepth" value="3" min="0" max="10">
       </div>
@@ -176,6 +190,12 @@
       <button id="exportBtn" class="ghost-btn" disabled>Export CSV</button>
       <button id="reportBtn" class="ghost-btn" disabled>Client Report</button>
     </div>
+    <div id="listUrlsField" style="display:none; margin-top:14px;">
+      <label for="listUrls" class="sub-label" style="margin-top:0;">URLs to audit (one per line, up to 2,000)</label>
+      <textarea id="listUrls" rows="6" class="ft-input" style="width:100%; resize:vertical;" placeholder="https://example.com/&#10;https://example.com/services/&#10;https://example.com/contact/"></textarea>
+      <div class="help">Each URL is fetched once and audited; links aren't followed, and redirects are reported rather than followed. URL rules for removing query parameters still apply.</div>
+    </div>
+    <div id="crawlError" class="form-error" style="display:none;"></div>
     <details style="margin-top: 14px;">
       <summary style="cursor:pointer; font-size:12px; color:var(--text-dim); text-transform:uppercase; letter-spacing:0.06em;">URL rules (optional)</summary>
       <div style="margin-top:12px; display:grid; grid-template-columns:repeat(auto-fit, minmax(260px, 1fr)); gap:14px;">
@@ -205,6 +225,7 @@
       </div>
       <div style="font-size:11.5px; color:var(--text-dim); margin-top:6px;">Removed parameters are stripped before a URL is queued, so <code>/shoes?utm_source=x</code> and <code>/shoes</code> count as one page.</div>
     </details>
+    <div id="extrasBlock"></div>
   </div>
 
   <div class="panel" style="padding: 0;">
@@ -231,6 +252,8 @@
     <div class="tab" data-tab="images">Images</div>
     <div class="tab" data-tab="structure">Site structure</div>
     <div class="tab" data-tab="aiaccess">AI Access</div>
+    <div class="tab" data-tab="custom">Custom</div>
+    <div class="tab" data-tab="pagespeed">PageSpeed</div>
   </div>
 
   <div id="pagesTab">
@@ -301,6 +324,30 @@
         <tbody id="aiAccessBody"></tbody>
       </table>
     </div>
+  </div>
+
+  <div id="customTab" style="display:none;">
+    <div class="panel" id="customErrorsPanel" style="display:none;"></div>
+    <div class="table-wrap">
+      <table>
+        <thead id="customHead"></thead>
+        <tbody id="customBody"></tbody>
+      </table>
+    </div>
+    <div class="empty" id="customEmpty">No custom extraction or search rules on this crawl. Add them under "Custom extraction &amp; search" before starting a crawl.</div>
+  </div>
+
+  <div id="pagespeedTab" style="display:none;">
+    <div class="table-wrap">
+      <table>
+        <thead><tr>
+          <th>URL</th><th>Score</th><th>Lab LCP</th><th>Lab TBT</th><th>Lab CLS</th>
+          <th title="75th percentile of real Chrome users (CrUX)">Field LCP</th><th>Field INP</th><th>Field CLS</th><th>Field data</th>
+        </tr></thead>
+        <tbody id="pagespeedBody"></tbody>
+      </table>
+    </div>
+    <div class="empty" id="pagespeedEmpty">PageSpeed Insights wasn't run on this crawl. Turn it on under "PageSpeed Insights" before starting a crawl.</div>
   </div>
 
   <footer>Runs locally against the URL you provide. Please only crawl sites you own or have permission to audit.</footer>
@@ -410,6 +457,8 @@
       </div>
       <div style="font-size:11.5px; color:var(--text-dim); margin-top:6px;">Removed parameters are stripped before a URL is queued, so <code>/shoes?utm_source=x</code> and <code>/shoes</code> count as one page. Every scheduled run uses these rules, so runs stay comparable.</div>
     </details>
+    <div id="schedExtrasBlock"></div>
+    <div id="schedError" class="form-error" style="display:none;"></div>
     </div>
     <div class="table-wrap">
       <table>
@@ -440,6 +489,9 @@ let pages = [];
 let imageIssues = [];
 let externalLinkIssues = [];
 let sitemapNonindexable = [];
+let customConfig = null;
+let customErrors = {};
+let crawlMode = 'spider';
 let sitemapOrphans = [];
 let sitemapFound = false;
 let aiCrawlerAccess = [];
@@ -486,6 +538,215 @@ function excludedNote(count) {
   return count ? ` ${count} link${count === 1 ? '' : 's'} skipped by URL rules.` : '';
 }
 
+const EXTRACT_TYPES = [['css', 'CSS selector'], ['xpath', 'XPath'], ['regex', 'Regex']];
+
+function optionList(pairs, selected) {
+  return pairs.map(([v, l]) => `<option value="${v}" ${v === selected ? 'selected' : ''}>${l}</option>`).join('');
+}
+
+function extractRowHtml(r) {
+  r = r || { name: '', type: 'css', expr: '', attr: '' };
+  return `<div class="rule-row extract-row">
+    <input type="text" class="ft-input r-name" style="width:150px;" placeholder="Column name" value="${escapeHtml(r.name)}">
+    <select class="ft-input r-type">${optionList(EXTRACT_TYPES, r.type)}</select>
+    <input type="text" class="ft-input r-expr grow" placeholder="e.g. .author-name, //meta[@property='og:type']/@content, UA-\\d+-\\d+" value="${escapeHtml(r.expr)}">
+    <input type="text" class="ft-input r-attr" style="width:150px; ${r.type === 'regex' ? 'display:none;' : ''}" placeholder="Attribute" title="Optional: return this attribute (e.g. content, href) instead of the text" value="${escapeHtml(r.attr || '')}">
+    <button type="button" class="ghost-btn rule-x" onclick="this.parentElement.remove()" title="Remove">✕</button>
+  </div>`;
+}
+
+function searchRowHtml(r) {
+  r = r || { name: '', mode: 'contains', type: 'text', scope: 'text', pattern: '' };
+  return `<div class="rule-row search-row">
+    <input type="text" class="ft-input r-name" style="width:150px;" placeholder="Column name" value="${escapeHtml(r.name)}">
+    <select class="ft-input r-mode">${optionList([['contains', 'Contains'], ['missing', "Doesn't contain"]], r.mode)}</select>
+    <select class="ft-input r-type">${optionList([['text', 'Text'], ['regex', 'Regex']], r.type)}</select>
+    <select class="ft-input r-scope">${optionList([['text', 'Page text'], ['html', 'HTML source']], r.scope)}</select>
+    <input type="text" class="ft-input r-pattern grow" placeholder="e.g. lorem ipsum, 555-0100, googletagmanager.com/gtm.js" value="${escapeHtml(r.pattern)}">
+    <button type="button" class="ghost-btn rule-x" onclick="this.parentElement.remove()" title="Remove">✕</button>
+  </div>`;
+}
+
+function buildExtrasBlock(containerId, prefix) {
+  const id = (name) => rulesId(prefix, name);
+  const isMain = !prefix;
+  $(containerId).innerHTML = `
+    <details style="margin-top: 14px;">
+      <summary style="cursor:pointer; font-size:12px; color:var(--text-dim); text-transform:uppercase; letter-spacing:0.06em;">Custom extraction &amp; search (optional)</summary>
+      <span class="sub-label">Extraction: pull a value out of every page</span>
+      <div id="${id('extractRows')}"></div>
+      <button type="button" class="ghost-btn" style="padding:6px 12px; font-size:12px;" onclick="addRuleRow('${prefix}', 'extract')">+ Add extraction</button>
+      <div class="help">CSS selector or XPath returns the element's text, or the named attribute if you give one (e.g. <code>content</code>, <code>href</code>). Regex runs on the HTML source and returns the first capture group if there is one. Up to 10 values per page.</div>
+      <span class="sub-label">Search: flag pages that contain, or are missing, something</span>
+      <div id="${id('searchRows')}"></div>
+      <button type="button" class="ghost-btn" style="padding:6px 12px; font-size:12px;" onclick="addRuleRow('${prefix}', 'search')">+ Add search</button>
+      <div class="help">Text matching ignores case. "Page text" searches what a visitor reads; "HTML source" also searches tags, scripts and attributes.</div>
+    </details>
+    <details style="margin-top: 14px;">
+      <summary style="cursor:pointer; font-size:12px; color:var(--text-dim); text-transform:uppercase; letter-spacing:0.06em;">PageSpeed Insights (optional)</summary>
+      <div style="margin-top:12px; display:flex; flex-wrap:wrap; gap:14px; align-items:flex-end;">
+        <div class="field checkbox">
+          <input type="checkbox" id="${id('psiEnabled')}">
+          <label for="${id('psiEnabled')}">Run PageSpeed Insights after the crawl</label>
+        </div>
+        <div class="field">
+          <label for="${id('psiStrategy')}">Device</label>
+          <select id="${id('psiStrategy')}" class="ft-input" style="padding:9px 10px;">${optionList([['mobile', 'Mobile'], ['desktop', 'Desktop']], 'mobile')}</select>
+        </div>
+        <div class="field">
+          <label for="${id('psiMaxUrls')}">URLs to test</label>
+          <input type="number" id="${id('psiMaxUrls')}" value="10" min="1" max="100">
+        </div>
+        ${isMain ? `
+        <div class="field" style="flex:1; min-width:240px;">
+          <label for="psiApiKey">Google API key</label>
+          <input type="password" id="psiApiKey" placeholder="Paste a key to save it" autocomplete="off">
+        </div>
+        <button type="button" class="ghost-btn" id="psiKeySave">Save key</button>` : ''}
+      </div>
+      <div class="help">${isMain ? '<span id="psiKeyStatus"></span> ' : 'Uses the API key saved on the crawl form. '}Tests the strongest-linked indexable pages (in list mode, the first ones in your list). Each test takes 10 to 30 seconds. Without a key, Google allows very few requests; a free key from Google Cloud raises that to thousands a day. The key is stored only in your local database.</div>
+    </details>`;
+}
+
+function addRuleRow(prefix, kind, rule) {
+  const container = $(rulesId(prefix, kind === 'extract' ? 'extractRows' : 'searchRows'));
+  container.insertAdjacentHTML('beforeend', kind === 'extract' ? extractRowHtml(rule) : searchRowHtml(rule));
+  const row = container.lastElementChild;
+  if (kind === 'extract') {
+    row.querySelector('.r-type').addEventListener('change', (e) => {
+      row.querySelector('.r-attr').style.display = e.target.value === 'regex' ? 'none' : '';
+    });
+  }
+}
+
+function readExtras(prefix) {
+  const id = (name) => rulesId(prefix, name);
+  const extractions = [...$(id('extractRows')).querySelectorAll('.extract-row')].map(row => ({
+    name: row.querySelector('.r-name').value.trim(),
+    type: row.querySelector('.r-type').value,
+    expr: row.querySelector('.r-expr').value.trim(),
+    attr: row.querySelector('.r-attr').value.trim(),
+  }));
+  const searches = [...$(id('searchRows')).querySelectorAll('.search-row')].map(row => ({
+    name: row.querySelector('.r-name').value.trim(),
+    mode: row.querySelector('.r-mode').value,
+    type: row.querySelector('.r-type').value,
+    scope: row.querySelector('.r-scope').value,
+    pattern: row.querySelector('.r-pattern').value.trim(),
+  }));
+  return {
+    extractions, searches,
+    psi: {
+      enabled: $(id('psiEnabled')).checked,
+      strategy: $(id('psiStrategy')).value,
+      max_urls: parseInt($(id('psiMaxUrls')).value || '10', 10),
+    },
+  };
+}
+
+function fillExtras(prefix, custom) {
+  const id = (name) => rulesId(prefix, name);
+  custom = custom || {};
+  $(id('extractRows')).innerHTML = '';
+  $(id('searchRows')).innerHTML = '';
+  (custom.extractions || []).forEach(r => addRuleRow(prefix, 'extract', r));
+  (custom.searches || []).forEach(r => addRuleRow(prefix, 'search', r));
+  const psi = custom.psi || {};
+  $(id('psiEnabled')).checked = !!psi.enabled;
+  $(id('psiStrategy')).value = psi.strategy === 'desktop' ? 'desktop' : 'mobile';
+  $(id('psiMaxUrls')).value = psi.max_urls || 10;
+}
+
+async function loadPsiKeyStatus() {
+  const res = await fetch('/api/settings');
+  const data = await res.json();
+  $('psiKeyStatus').textContent = data.psi_key_set ? `API key saved (${data.psi_key_hint}).` : 'No API key saved yet.';
+}
+
+async function savePsiKey() {
+  const res = await fetch('/api/settings', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ psi_api_key: $('psiApiKey').value.trim() }),
+  });
+  await res.json();
+  $('psiApiKey').value = '';
+  loadPsiKeyStatus();
+}
+
+function applyMode() {
+  const list = $('crawlMode').value === 'list';
+  $('urlField').style.display = list ? 'none' : '';
+  document.querySelectorAll('.spider-only').forEach(el => { el.style.display = list ? 'none' : ''; });
+  $('listUrlsField').style.display = list ? '' : 'none';
+}
+
+function cwvBadge(metric, kind) {
+  if (!metric || metric.value === null || metric.value === undefined) return '—';
+  const cls = metric.category === 'FAST' ? 'ok' : metric.category === 'AVERAGE' ? 'redirect' : metric.category === 'SLOW' ? 'bad' : '';
+  const text = kind === 'cls' ? Number(metric.value).toFixed(2) : kind === 'inp' ? `${Math.round(metric.value)} ms` : `${(metric.value / 1000).toFixed(1)} s`;
+  return `<span class="badge ${cls}">${text}</span>`;
+}
+
+function scoreBadge(score) {
+  if (score === null || score === undefined) return '—';
+  const cls = score >= 90 ? 'ok' : score >= 50 ? 'redirect' : 'bad';
+  return `<span class="badge ${cls}">${score}</span>`;
+}
+
+function renderPageSpeed() {
+  const tested = pages.filter(p => p.psi);
+  $('pagespeedEmpty').style.display = tested.length ? 'none' : '';
+  $('pagespeedBody').innerHTML = tested.map(p => {
+    const psi = p.psi;
+    if (psi.error) {
+      return `<tr><td class="url-cell" title="${escapeHtml(p.url)}">${escapeHtml(p.url)}</td><td colspan="8"><span class="badge bad">Error</span> ${escapeHtml(psi.error)}</td></tr>`;
+    }
+    const f = psi.field || {};
+    const source = psi.field_source === 'url' ? 'This URL' : psi.field_source === 'origin' ? 'Whole site (origin)' : 'Not enough traffic';
+    return `<tr>
+      <td class="url-cell" title="${escapeHtml(p.url)}">${escapeHtml(p.url)}</td>
+      <td>${scoreBadge(psi.score)}</td>
+      <td>${psi.lab_lcp_ms !== null && psi.lab_lcp_ms !== undefined ? (psi.lab_lcp_ms / 1000).toFixed(1) + ' s' : '—'}</td>
+      <td>${psi.lab_tbt_ms !== null && psi.lab_tbt_ms !== undefined ? psi.lab_tbt_ms + ' ms' : '—'}</td>
+      <td>${psi.lab_cls !== null && psi.lab_cls !== undefined ? psi.lab_cls.toFixed(2) : '—'}</td>
+      <td>${cwvBadge(f.lcp, 'lcp')}</td>
+      <td>${cwvBadge(f.inp, 'inp')}</td>
+      <td>${cwvBadge(f.cls, 'cls')}</td>
+      <td>${source}</td>
+    </tr>`;
+  }).join('');
+}
+
+function renderCustom() {
+  const ex = (customConfig && customConfig.extractions) || [];
+  const se = (customConfig && customConfig.searches) || [];
+  const hasRules = ex.length || se.length;
+  $('customEmpty').style.display = hasRules ? 'none' : '';
+  const errs = Object.entries(customErrors || {});
+  $('customErrorsPanel').style.display = errs.length ? '' : 'none';
+  $('customErrorsPanel').innerHTML = errs.map(([n, e]) => `<div><span class="badge bad">Rule error</span> <b>${escapeHtml(n)}</b>: ${escapeHtml(e)}</div>`).join('');
+  if (!hasRules) { $('customHead').innerHTML = ''; $('customBody').innerHTML = ''; return; }
+  $('customHead').innerHTML = `<tr><th>URL</th>${ex.map(r => `<th>${escapeHtml(r.name)}</th>`).join('')}${se.map(r => `<th title="${r.mode === 'missing' ? "Doesn't contain" : 'Contains'}: ${escapeHtml(r.pattern)}">${escapeHtml(r.name)}</th>`).join('')}</tr>`;
+  const rows = pages.filter(p => p.is_html);
+  $('customBody').innerHTML = rows.map(p => {
+    const exCells = ex.map(r => {
+      const vals = (p.extract || {})[r.name] || [];
+      if (!vals.length) return '<td><span class="badge blocked">None</span></td>';
+      const shown = escapeHtml(vals[0]) + (vals.length > 1 ? ` <span style="color:var(--text-dim)">+${vals.length - 1}</span>` : '');
+      return `<td class="url-cell" title="${escapeHtml(vals.join(' | '))}">${shown}</td>`;
+    }).join('');
+    const seCells = se.map(r => {
+      const count = (p.search || {})[r.name];
+      if (count === undefined) return '<td>—</td>';
+      const flagged = r.mode === 'contains' ? count > 0 : count === 0;
+      const label = r.mode === 'contains' ? (count ? `Found (${count})` : 'Not found') : (count ? `Present (${count})` : 'Missing');
+      return `<td><span class="badge ${flagged ? 'bad' : 'ok'}">${label}</span></td>`;
+    }).join('');
+    return `<tr><td class="url-cell" title="${escapeHtml(p.url)}">${escapeHtml(p.url)}</td>${exCells}${seCells}</tr>`;
+  }).join('');
+}
+
 function rulesId(prefix, name) {
   return prefix ? prefix + name[0].toUpperCase() + name.slice(1) : name;
 }
@@ -526,6 +787,8 @@ document.querySelectorAll('.tab').forEach(tab => {
     $('imagesTab').style.display = currentTab === 'images' ? '' : 'none';
     $('structureTab').style.display = currentTab === 'structure' ? '' : 'none';
     $('aiaccessTab').style.display = currentTab === 'aiaccess' ? '' : 'none';
+    $('customTab').style.display = currentTab === 'custom' ? '' : 'none';
+    $('pagespeedTab').style.display = currentTab === 'pagespeed' ? '' : 'none';
     render();
   });
 });
@@ -548,8 +811,11 @@ document.querySelectorAll('th[data-sort]').forEach(th => {
 });
 
 async function startCrawl() {
+  const mode = $('crawlMode').value;
   const url = $('url').value.trim();
-  if (!url) { $('url').focus(); return; }
+  if (mode === 'spider' && !url) { $('url').focus(); return; }
+  if (mode === 'list' && !$('listUrls').value.trim()) { $('listUrls').focus(); return; }
+  $('crawlError').style.display = 'none';
 
   pages = [];
   $('startBtn').disabled = true;
@@ -570,6 +836,9 @@ async function startCrawl() {
     custom_user_agent: $('customUserAgent').value.trim(),
     exclude_patterns: $('excludePatterns').value,
     ...readUrlRules(''),
+    ...readExtras(''),
+    mode,
+    list_urls: $('listUrls').value,
   };
 
   const res = await fetch('/api/crawl', {
@@ -580,6 +849,9 @@ async function startCrawl() {
   const data = await res.json();
   if (data.error) {
     $('ticker').textContent = 'Error: ' + data.error;
+    $('crawlError').textContent = data.error;
+    $('crawlError').style.display = '';
+    $('tickerRow').classList.remove('live');
     $('startBtn').disabled = false;
     $('stopBtn').disabled = true;
     return;
@@ -602,6 +874,9 @@ async function loadCrawlIntoView(id, data) {
   imageIssues = data.image_issues || [];
   externalLinkIssues = data.external_link_issues || [];
   sitemapNonindexable = data.sitemap_nonindexable || [];
+  customConfig = data.custom || null;
+  customErrors = data.custom_errors || {};
+  crawlMode = data.mode || 'spider';
   sitemapOrphans = data.sitemap_orphans || [];
   sitemapFound = data.sitemap_found;
   aiCrawlerAccess = data.ai_crawler_access || [];
@@ -611,6 +886,12 @@ async function loadCrawlIntoView(id, data) {
   $('label').value = data.label || '';
   $('excludePatterns').value = (data.exclude_patterns || []).join('\n');
   fillUrlRules('', data.url_rules);
+  fillExtras('', data.custom);
+  $('crawlMode').value = data.mode === 'list' ? 'list' : 'spider';
+  if (data.mode === 'list') {
+    $('listUrls').value = (data.pages || []).filter(p => p.depth === 0).map(p => p.url).join('\n');
+  }
+  applyMode();
 
   if (data.status === 'running') {
     $('startBtn').disabled = true;
@@ -655,13 +936,18 @@ function poll() {
     imageIssues = data.image_issues || [];
     externalLinkIssues = data.external_link_issues || [];
     sitemapNonindexable = data.sitemap_nonindexable || [];
+    customConfig = data.custom || null;
+    customErrors = data.custom_errors || {};
+    crawlMode = data.mode || 'spider';
     sitemapOrphans = data.sitemap_orphans || [];
     sitemapFound = data.sitemap_found;
     aiCrawlerAccess = data.ai_crawler_access || [];
     llmsTxt = data.llms_txt || { found: false, size_bytes: 0, title: null, line_count: 0 };
     lastMaxDepth = data.max_depth;
     $('statQueued').textContent = data.queued;
-    if (data.phase === 'sitemap') {
+    if (data.phase === 'pagespeed') {
+      $('ticker').textContent = `Running PageSpeed Insights… ${data.psi_checked || 0} of ${data.psi_total || 0} (each takes 10 to 30 seconds)`;
+    } else if (data.phase === 'sitemap') {
       $('ticker').textContent = `Checking sitemap URLs the crawl didn't reach… ${data.sitemap_checked || 0} of ${data.sitemap_to_check || 0}`;
     } else if (data.phase === 'external') {
       $('ticker').textContent = `Checking external links… ${data.external_checked || 0} of ${Math.min(data.external_total || 0, 500)}`;
@@ -891,6 +1177,28 @@ function getIssues() {
     issues.push({ issue: 'Near-duplicate content', url: pair.url, detail: `similar to ${pair.matches}` });
   });
 
+  const searchRules = {};
+  ((customConfig && customConfig.searches) || []).forEach(r => { searchRules[r.name] = r; });
+  pages.forEach(p => {
+    Object.entries(p.search || {}).forEach(([name, count]) => {
+      const rule = searchRules[name];
+      if (!rule) return;
+      if (rule.mode === 'contains' && count) issues.push({ issue: `Custom search found: ${name}`, url: p.url, detail: `${count} match${count === 1 ? '' : 'es'}` });
+      if (rule.mode === 'missing' && !count) issues.push({ issue: `Custom search missing: ${name}`, url: p.url, detail: '' });
+    });
+    const psi = p.psi;
+    if (psi && psi.score !== null && psi.score !== undefined && psi.score < 50) {
+      issues.push({ issue: 'Poor PageSpeed score', url: p.url, detail: `${psi.score}/100 (${psi.strategy})` });
+    }
+    if (psi && psi.field) {
+      const slow = Object.entries(psi.field).filter(([, m]) => m.category === 'SLOW').map(([k]) => k.toUpperCase());
+      if (slow.length) {
+        const where = psi.field_source === 'origin' ? 'origin-level data' : 'this URL';
+        issues.push({ issue: 'Core Web Vitals failing (real users)', url: p.url, detail: `${slow.join(', ')} poor, ${where}` });
+      }
+    }
+  });
+
   sitemapNonindexable.forEach(item => {
     const where = item.linked ? '' : ' (not linked internally)';
     issues.push({ issue: 'Non-indexable URL in sitemap', url: item.url, detail: `${item.reason}${where}` });
@@ -926,6 +1234,8 @@ function render() {
   if (currentTab === 'images') renderImages();
   if (currentTab === 'structure') renderStructure();
   if (currentTab === 'aiaccess') renderAiAccess();
+  if (currentTab === 'custom') renderCustom();
+  if (currentTab === 'pagespeed') renderPageSpeed();
 }
 
 function renderPages() {
@@ -1257,10 +1567,12 @@ function timeUntil(unixSeconds) {
 $('createScheduleBtn').addEventListener('click', async () => {
   const url = $('schedUrl').value.trim();
   if (!url) { $('schedUrl').focus(); return; }
-  await fetch('/api/schedules', {
+  $('schedError').style.display = 'none';
+  const res = await fetch('/api/schedules', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
+      ...readExtras('sched'),
       url,
       label: $('schedLabel').value.trim(),
       frequency_hours: parseFloat($('schedFrequency').value),
@@ -1274,6 +1586,12 @@ $('createScheduleBtn').addEventListener('click', async () => {
       ...readUrlRules('sched'),
     }),
   });
+  const created = await res.json();
+  if (created.error) {
+    $('schedError').textContent = created.error;
+    $('schedError').style.display = '';
+    return;
+  }
   $('schedUrl').value = '';
   $('schedLabel').value = '';
   loadSchedules();
@@ -1359,6 +1677,11 @@ $('userAgentPreset').addEventListener('change', () => {
   $('customUserAgentField').style.display = $('userAgentPreset').value === 'custom' ? '' : 'none';
 });
 
+buildExtrasBlock('extrasBlock', '');
+buildExtrasBlock('schedExtrasBlock', 'sched');
+$('psiKeySave').addEventListener('click', savePsiKey);
+$('crawlMode').addEventListener('change', applyMode);
+loadPsiKeyStatus();
 loadUserAgentPresets();
 resumeIfCrawling();
 
